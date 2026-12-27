@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+*.mp4
+bin/
+.env*
+!.env.example
+.venv/
+output/.work*/

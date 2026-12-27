@@ -1,0 +1,127 @@
+name: Make Short
+
+# Renders a shorts-studio Short on GitHub's runners: story (premise pack or
+# --script-json) -> edge-tts narration -> karaoke-captioned vertical mp4.
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Render preset"
+        type: choice
+        options:
+          - default
+          - cinematic
+          - fast
+        default: default
+      rule:
+        description: "Premise pack (fake-real | watched | speed-clock) or a free-text world-rule sentence"
+        type: string
+        default: "fake-real"
+      style:
+        description: "Narration person"
+        type: choice
+        options:
+          - first
+          - third
+        default: first
+      length:
+        description: "Runtime band estimated (short ~90-102s, standard ~121-134s, long ~155-167s)"
+        type: choice
+        options:
+          - short
+          - standard
+          - long
+        default: standard
+      seed:
+        description: "Deterministic story/scene seed"
+        type: string
+        default: "42"
+      voice:
+        description: "edge-tts voice (blank = style default)"
+        type: string
+        default: ""
+      title:
+        description: "Title card / output filename"
+        type: string
+        default: "My Short"
+      script_json:
+        description: "Optional path (in this repo) to a script JSON file; overrides --rule"
+        type: string
+        default: ""
+      music:
+        description: "Optional repo-relative background music file (blank = narration only)"
+        type: string
+        default: ""
+      scenes_dir:
+        description: "Optional repo-relative folder of per-line scene images (001.jpg, ...; blank = procedural cards)"
+        type: string
+        default: ""
+      cool:
+        description: "Low-heat render (no 4K scale upscale, single-pass burn, -threads 2)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg + fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          ffmpeg -version | head -1
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install -r requirements.txt
+
+      - name: Render short
+        env:
+          # Inputs go through env, never interpolated into the shell script,
+          # so titles/rules with quotes cannot break (or inject into) the run.
+          PRESET: ${{ inputs.preset }}
+          RULE: ${{ inputs.rule }}
+          STYLE: ${{ inputs.style }}
+          LENGTH: ${{ inputs.length }}
+          SEED: ${{ inputs.seed }}
+          VOICE: ${{ inputs.voice }}
+          TITLE: ${{ inputs.title }}
+          SCRIPT_JSON: ${{ inputs.script_json }}
+          COOL: ${{ inputs.cool }}
+          MUSIC: ${{ inputs.music }}
+          SCENES_DIR: ${{ inputs.scenes_dir }}
+        run: |
+          if ! [[ "$SEED" =~ ^-?[0-9]+$ ]]; then
+            echo "seed must be an integer, got: $SEED" >&2
+            exit 1
+          fi
+          ARGS=(--preset "$PRESET" --rule "$RULE" --style "$STYLE"
+                --length "$LENGTH" --seed "$SEED" --title "$TITLE")
+          if [ -n "$VOICE" ]; then ARGS+=(--voice "$VOICE"); fi
+          if [ -n "$SCRIPT_JSON" ]; then ARGS+=(--script-json "$SCRIPT_JSON"); fi
+          if [ -n "$MUSIC" ]; then ARGS+=(--music "$MUSIC"); fi
+          if [ -n "$SCENES_DIR" ]; then ARGS+=(--scenes-dir "$SCENES_DIR"); fi
+          if [ "$COOL" = "true" ]; then ARGS+=(--cool); fi
+          python cli_render.py "${ARGS[@]}"
+          ls -lh output/
+
+      - name: Upload rendered short
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: short-video
+          path: output/*.mp4
+          if-no-files-found: error
+          retention-days: 7
