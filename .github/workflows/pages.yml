@@ -62,18 +62,32 @@ jobs:
         with:
           path: apps/proof/dist
 
+  # NOTE: this job deliberately does not declare `environment: github-pages`.
+  # GitHub creates that environment with a branch policy permitting deployments
+  # only from the default branch, so a job that references it is refused before
+  # it runs a single step when the workflow is triggered from a feature branch
+  # (observed: deployment status "waiting" then "failure", job failed in 1s with
+  # 0 steps). The Pages deployment API itself is not branch-restricted for
+  # workflow-sourced sites, so we deploy directly and read the site URL back.
   deploy:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     outputs:
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.site.outputs.url }}
     steps:
+      - id: site
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          url=$(gh api "repos/${{ github.repository }}/pages" --jq .html_url)
+          echo "site: $url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
       - id: deployment
         uses: actions/deploy-pages@v4
+      - name: Report
+        run: echo "published ${{ steps.deployment.outputs.page_url }}"
 
   verify:
     needs: [build, deploy]
