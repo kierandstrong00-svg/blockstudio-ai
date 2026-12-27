@@ -15,6 +15,8 @@ import {
 import { collectCapabilities, type CapabilityReport } from './lib/capabilities';
 import { synthesizeNarration, visemeAt, type NarrationResult } from './tts/headtts';
 import { runTtsDiagnostic, type DiagnosticStage } from './tts/diagnose';
+import { DEMO_STORY } from './stage/story';
+import { validateStory } from './stage/director';
 
 type Phase = 'idle' | 'running' | 'paused' | 'done' | 'error';
 
@@ -39,7 +41,7 @@ export default function App() {
   const [report, setReport] = useState<CapabilityReport | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
 
-  const [durationSec, setDurationSec] = useState(5);
+  const [durationSec, setDurationSec] = useState(30);
   const [postFx, setPostFx] = useState(true);
   const [phase, setPhase] = useState<Phase>('idle');
   const [progress, setProgress] = useState<{
@@ -380,6 +382,25 @@ export default function App() {
         screen: { width: window.screen.width, height: window.screen.height, dpr: window.devicePixelRatio },
         viewport: { width: window.innerWidth, height: window.innerHeight },
       },
+      story: (() => {
+        const validation = validateStory(DEMO_STORY);
+        return {
+          id: DEMO_STORY.id,
+          title: DEMO_STORY.title,
+          durationMs: DEMO_STORY.durationMs,
+          fps: DEMO_STORY.fps,
+          scenes: DEMO_STORY.scenes.map((scene) => ({
+            id: scene.id,
+            set: scene.setId,
+            startMs: scene.startMs,
+            durationMs: scene.durationMs,
+            transition: scene.transition,
+            shots: scene.shots.map((shot) => ({ atMs: shot.atMs, camera: shot.camera, subject: shot.subject })),
+            actors: scene.actors.map((actor) => actor.characterId),
+          })),
+          validation: { ok: validation.ok, problems: validation.problems, stats: validation.stats },
+        };
+      })(),
       capabilities: report,
       exportIntegrity: {
         narrationInExport: narrInExport && narration !== null,
@@ -537,6 +558,9 @@ export default function App() {
           : 'not checked'
       } - narration in export: ${narrInExport && narration ? 'YES' : 'no'}`,
     );
+    lines.push(
+      `  1d. Story: ${DEMO_STORY.title} · ${DEMO_STORY.durationMs / 1000}s · ${DEMO_STORY.scenes.length} scenes · ${DEMO_STORY.scenes.reduce((n, sc) => n + sc.shots.length, 0)} shots · sets: ${[...new Set(DEMO_STORY.scenes.map((sc) => sc.setId))].join('/')}`,
+    );
     lines.push(`  6. Browser report: included below / in the JSON`);
     lines.push('');
     if (checkpoints.length) lines.push(`Checkpoints reached: ${checkpoints.join(', ')}`);
@@ -635,9 +659,11 @@ export default function App() {
               disabled={phase === 'running'}
               style={{ minWidth: 120 }}
             >
+              <option value={30}>30 s (900 frames) — full demo story</option>
               <option value={5}>5 s (150 frames)</option>
               <option value={10}>10 s (300 frames)</option>
               <option value={15}>15 s (450 frames)</option>
+              <option value={60}>60 s (1800 frames) — loops the story</option>
             </select>
           </span>
                   {narrInExport && narration && (

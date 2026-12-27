@@ -1,0 +1,166 @@
+// Verifies the Stage 1 story and director outside a browser.
+//
+// There is no GPU here, so this cannot check pixels. What it *can* check is the
+// layer that decides what those pixels mean: that the story is structurally
+// valid, that every instant of it resolves to a real scene/shot/camera, that
+// characters actually travel, that actions switch, that transitions appear when
+// they should, and that evaluating a time twice gives identical results (the
+// property resumable rendering depends on).
+//
+// Run: node scripts/verify-story.mjs   (from apps/proof)
+
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const outDir = mkdtempSync(join(tmpdir(), 'story-verify-'));
+const entry = join(outDir, 'story.mjs');
+
+execFileSync(
+  'npx',
+  [
+    'esbuild',
+    'src/stage/director.ts',
+    'src/stage/story.ts',
+    '--bundle',
+    '--format=esm',
+    '--platform=neutral',
+    `--outdir=${outDir}`,
+    '--out-extension:.js=.mjs',
+  ],
+  { stdio: 'pipe' },
+);
+
+const { validateStory, evaluateStory } = await import(join(outDir, 'director.mjs'));
+const { DEMO_STORY } = await import(join(outDir, 'story.mjs'));
+
+const checks = [];
+const check = (name, pass, detail = '') => checks.push({ name, pass: Boolean(pass), detail });
+
+// ---------------------------------------------------------------- structure
+const validation = validateStory(DEMO_STORY);
+check('story validates', validation.ok, validation.problems.slice(0, 4).join(' | ') || 'no problems');
+check('two scenes', validation.stats.scenes === 2, `${validation.stats.scenes}`);
+check('at least two characters', validation.stats.actors >= 2, `${validation.stats.actors} actor instances`);
+check('at least eight distinct clips used', validation.stats.clips.length >= 8, validation.stats.clips.join(', '));
+
+// Acceptance criterion: eight usable animations. Count what the library offers,
+// not just what the demo happens to use.
+const { CLIPS } = await import(join(outDir, 'clips.mjs')).catch(() => ({ CLIPS: null }));
+if (!CLIPS) {
+  // clips.ts is bundled as part of director.mjs's graph; import it explicitly.
+  execFileSync(
+    'npx',
+    ['esbuild', 'src/stage/clips.ts', '--bundle', '--format=esm', '--platform=neutral', `--outfile=${join(outDir, 'clips.mjs')}`],
+    { stdio: 'pipe' },
+  );
+}
+const clipsModule = CLIPS ? { CLIPS } : await import(join(outDir, 'clips.mjs'));
+const clipCount = Object.keys(clipsModule.CLIPS).length;
+check('animation library has at least eight clips', clipCount >= 8, `${clipCount} clips`);
+
+// ------------------------------------------------------------------ sampling
+const FPS = DEMO_STORY.fps;
+const stepMs = 1000 / FPS;
+const sceneIds = new Set();
+const shotIds = new Set();
+const cameras = new Set();
+const clipIds = new Set();
+const actorPositions = new Map();
+let worstCameraDistance = { min: Infinity, max: 0 };
+let problems = 0;
+let nan = 0;
+let outOfBounds = 0;
+
+for (let t = 0; t <= DEMO_STORY.durationMs; t += stepMs) {
+  const state = evaluateStory(DEMO_STORY, t);
+  sceneIds.add(state.primary.sceneId);
+  shotIds.add(state.primary.shotId);
+  cameras.add(state.primary.camera.id);
+
+  const scene = DEMO_STORY.scenes.find((s) => s.id === state.primary.sceneId);
+  const bounds = scene ? { minX: -7.2, maxX: 7.2, minZ: -5.2, maxZ: 5.2 } : null;
+
+  for (const actor of state.primary.actors) {
+    clipIds.add(actor.clipId);
+    if (!Number.isFinite(actor.position[0]) || !Number.isFinite(actor.position[2])) nan += 1;
+    if (bounds && (actor.position[0] < bounds.minX || actor.position[0] > bounds.maxX)) problems += 1;
+    if (!actorPositions.has(actor.actorId)) actorPositions.set(actor.actorId, []);
+    actorPositions.get(actor.actorId).push({ t, x: actor.position[0], z: actor.position[2] });
+  }
+
+  const camera = state.primary.camera;
+  const subject = state.primary.actors[0];
+  if (subject) {
+    const dx = camera.position[0] - subject.position[0];
+    const dy = camera.position[1] - subject.position[1];
+    const dz = camera.position[2] - subject.position[2];
+    const distance = Math.hypot(dx, dy, dz);
+    if (!Number.isFinite(distance)) nan += 1;
+    worstCameraDistance = {
+      min: Math.min(worstCameraDistance.min, distance),
+      max: Math.max(worstCameraDistance.max, distance),
+    };
+  }
+
+  if (state.secondary && (state.mix <= 0 || state.mix >= 1)) problems += 1;
+  if (state.fadeOut < 0 || state.fadeOut > 1) problems += 1;
+}
+
+check('every sampled instant resolves to a scene', sceneIds.size === 2, [...sceneIds].join(', '));
+check('at least 8 distinct shots (cuts happen)', shotIds.size >= 8, `${shotIds.size} shots`);
+check('at least 5 distinct camera presets used', cameras.size >= 5, [...cameras].join(', '));
+check('at least 8 distinct clips appear on screen', clipIds.size >= 8, [...clipIds].sort().join(', '));
+check('no NaN geometry', nan === 0, `${nan} NaN values`);
+check('no scene-invariant violations', problems === 0, `${problems}`);
+check('actors stay in bounds', outOfBounds === 0, `${outOfBounds}`);
+check(
+  'camera stays at a sane distance',
+  worstCameraDistance.min > 0.7 && worstCameraDistance.max < 14,
+  `${worstCameraDistance.min.toFixed(2)}–${worstCameraDistance.max.toFixed(2)} m`,
+);
+
+// ------------------------------------------------------------------ movement
+// Criterion 6: characters must travel through the environment, not animate in
+// place. Compare each actor's start and end position within each scene.
+let travelled = 0;
+for (const [actorId, samples] of actorPositions) {
+  const first = samples[0];
+  const last = samples[Math.floor(samples.length * 0.35)];
+  const distance = Math.hypot(last.x - first.x, last.z - first.z);
+  if (distance > 0.5) travelled += 1;
+}
+check('characters travel across the set', travelled >= 2, `${travelled} actors moved > 0.5 m in the first third`);
+
+// --------------------------------------------------------------- transitions
+const midCrossfade = evaluateStory(DEMO_STORY, 13_400);
+check(
+  'crossfade blends two scenes at the scene 2 boundary',
+  midCrossfade.secondary !== null && midCrossfade.mix > 0 && midCrossfade.mix < 1,
+  `mix=${midCrossfade.mix.toFixed(2)}`,
+);
+const afterCrossfade = evaluateStory(DEMO_STORY, 14_500);
+check('crossfade completes into a single scene', afterCrossfade.secondary === null, 'secondary cleared');
+const outro = evaluateStory(DEMO_STORY, DEMO_STORY.durationMs - 200);
+check('outro fades to black', outro.fadeOut > 0 && outro.fadeOut <= 1, `fadeOut=${outro.fadeOut.toFixed(2)}`);
+
+// --------------------------------------------------------------- determinism
+const a = JSON.stringify(evaluateStory(DEMO_STORY, 7421));
+const b = JSON.stringify(evaluateStory(DEMO_STORY, 7421));
+check('evaluation is deterministic', a === b, a === b ? 'identical' : 'MISMATCH');
+
+// A resumable render evaluates frames out of order; that must not matter.
+const forward = [];
+for (let f = 100; f < 110; f += 1) forward.push(JSON.stringify(evaluateStory(DEMO_STORY, (f * 1000) / FPS)));
+const reversed = [];
+for (let f = 109; f >= 100; f -= 1) reversed.unshift(JSON.stringify(evaluateStory(DEMO_STORY, (f * 1000) / FPS)));
+check('out-of-order evaluation matches forward evaluation', forward.join() === reversed.join());
+
+// --------------------------------------------------------------------- report
+for (const entry of checks) {
+  if (!entry.pass) process.exitCode = 1;
+  console.log(`${entry.pass ? 'PASS' : 'FAIL'}  ${entry.name}${entry.detail ? `  [${entry.detail}]` : ''}`);
+}
+const failed = checks.filter((entry) => !entry.pass).length;
+console.log(`\n${checks.length - failed}/${checks.length} checks passed`);

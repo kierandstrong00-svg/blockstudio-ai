@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
-import { createEngine, type FrameEngine } from '../engine/engine';
+import { createStageEngine, type StageFrameEngine } from '../engine/stageEngine';
+import { STORY_FRAMES } from '../stage/story';
 
 /**
  * Live 9:16 preview at a deliberately small size.
@@ -8,9 +9,20 @@ import { createEngine, type FrameEngine } from '../engine/engine';
  * before committing to a render, and so visemes can be shown driving a real
  * mouth rather than a CSS mock-up.
  */
-export function PreviewCanvas({ open, wide, fps = 30 }: { open: number; wide: number; fps?: number }) {
+export function PreviewCanvas({
+  open,
+  wide,
+  fps = 30,
+  frames = STORY_FRAMES,
+}: {
+  open: number;
+  wide: number;
+  fps?: number;
+  /** Frames in the story; the preview loops the whole piece. */
+  frames?: number;
+}) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const engineRef = useRef<FrameEngine | null>(null);
+  const engineRef = useRef<StageFrameEngine | null>(null);
   const visemeRef = useRef({ open, wide });
   visemeRef.current = { open, wide };
 
@@ -18,9 +30,9 @@ export function PreviewCanvas({ open, wide, fps = 30 }: { open: number; wide: nu
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
 
-    let engine: FrameEngine;
+    let engine: StageFrameEngine;
     try {
-      engine = createEngine({
+      engine = createStageEngine({
         canvas,
         width: 240,
         height: 427,
@@ -43,7 +55,7 @@ export function PreviewCanvas({ open, wide, fps = 30 }: { open: number; wide: nu
       if (now - last < interval) return;
       last = now;
       const elapsed = (now - start) / 1000;
-      const frame = Math.floor(elapsed * fps) % 150;
+      const frame = Math.floor(elapsed * fps) % Math.max(frames, 1);
       engine.setViseme(visemeRef.current.open, visemeRef.current.wide);
       engine.renderFrame(frame);
     };
@@ -54,7 +66,7 @@ export function PreviewCanvas({ open, wide, fps = 30 }: { open: number; wide: nu
       engine.dispose();
       engineRef.current = null;
     };
-  }, [fps]);
+  }, [fps, frames]);
 
   return <canvas ref={canvasRef} className="preview" width={240} height={427} />;
 }
