@@ -10,12 +10,13 @@ Reference format (Bloxy Productions / "In This Town" style long Shorts):
     4. Escalation beats, a midpoint twist, a climax that cashes in the premise,
        and a payoff line that callbacks the opening rule/prop.
     5. A day -> sunset -> dusk visual arc (the sun going down is the trigger).
-    6. Continuous narration with breathing pauses, music underneath, loudnorm,
+    6. Continuous narration with breathing pauses, optional music mixed underneath,
+       single-pass loudnorm (target -14 LUFS),
        and big karaoke captions (word-by-word highlight) burned into the frames.
 
 Pipeline: script (built-in premise packs, a free-text --rule, or --script-json)
--> per-line edge-tts -> wav segments + beat pauses -> audio mix (optional music
-ducking + loudnorm) -> Pillow scene cards (blocky figures, per-line location,
+-> per-line edge-tts -> wav segments + beat pauses -> audio mix (optional weighted
+music mix + single-pass loudnorm) -> Pillow scene cards (blocky figures, per-line location,
 prop icon, camera move) with karaoke captions drawn in -> ONE ffmpeg encode
 that pipes raw frames + mixed audio to libx264/aac.
 """
@@ -110,8 +111,15 @@ def ffmpeg_usable() -> bool:
     return shutil.which(FFMPEG) is not None
 
 
+_VOICE_NAMES_CACHE: set[str] | None = None
+
+
 def _preflight(config: "RenderConfig") -> None:
-    """Fail fast on missing Pillow/edge-tts/ffmpeg BEFORE any TTS calls."""
+    """Fail fast on missing assets/Pillow/edge-tts/ffmpeg BEFORE any TTS calls."""
+    if config.music and not Path(config.music).is_file():
+        raise ValueError(f"--music file not found: {config.music}")
+    if config.scenes_dir and not Path(config.scenes_dir).is_dir():
+        raise ValueError(f"--scenes-dir is not a directory: {config.scenes_dir}")
     try:
         for mod in ("PIL.Image", "PIL.ImageDraw", "PIL.ImageFont"):
             importlib.import_module(mod)
@@ -127,6 +135,24 @@ def _preflight(config: "RenderConfig") -> None:
                 "edge-tts is required for narration (pip install -r requirements.txt), "
                 "or pass --allow-silent-audio for a visuals-only smoke render."
             ) from exc
+    if not config.allow_silent_audio and config.voice:
+        # Validate the voice when the catalogue is reachable; offline failure
+        # to fetch the list is not fatal (synthesis will surface real errors).
+        global _VOICE_NAMES_CACHE
+        if _VOICE_NAMES_CACHE is None:
+            try:
+                _mod = importlib.import_module("edge_tts")
+                _list = getattr(_mod, "list_voices", None)
+                if _list is not None:
+                    _voices = asyncio.run(_list())
+                    _VOICE_NAMES_CACHE = {
+                        str(v.get("ShortName")) for v in _voices
+                        if isinstance(v, dict) and v.get("ShortName")
+                    }
+            except Exception:
+                _VOICE_NAMES_CACHE = None
+        if _VOICE_NAMES_CACHE is not None and config.voice not in _VOICE_NAMES_CACHE:
+            raise ValueError(f"unknown edge-tts voice: {config.voice!r}")
     if not ffmpeg_usable():
         raise RuntimeError(
             f"ffmpeg not found (resolved: {FFMPEG}). Install it with "
@@ -165,9 +191,9 @@ COOL_MAX_WIDTH, COOL_MAX_HEIGHT = 720, 1280
 # 150wpm estimate built-in packs run short ~90-102s, standard ~121-134s,
 # long ~155-167s (actual runtime varies with voice/rate; lint guards 172s).
 LENGTHS = {
-    "short":    {"lines": 17, "words": (180, 255), "escalation": 4,  "climax": 2},
-    "standard": {"lines": 23, "words": (250, 330), "escalation": 8,  "climax": 4},
-    "long":     {"lines": 29, "words": (315, 415), "escalation": 12, "climax": 6},
+    "short":    {"words": (180, 255), "escalation": 4,  "climax": 2},
+    "standard": {"words": (250, 330), "escalation": 8,  "climax": 4},
+    "long":     {"words": (315, 415), "escalation": 12, "climax": 6},
 }
 
 BEAT_PAUSE = {
@@ -209,7 +235,6 @@ class Line:
     text: str
     beat: str = "escalation"
     scene: str | None = None      # optional per-line scene image (Roblox render drop-in)
-    speaker: str | None = None
 
 
 @dataclass
@@ -551,12 +576,13 @@ def build_story(config: RenderConfig) -> list[Line]:
         must_include_last > 0 the pool's closing beats (trigger + punchline
         setup) are always played, in place, at the end.
         """
+        count = min(count, len(pool))
         idx = list(range(len(pool)))
         pinned = idx[-must_include_last:] if must_include_last else []
-        rest = idx[: len(idx) - must_include_last] if must_include_last else idx
+        if len(pinned) > count:
+            pinned = pinned[-count:] if count else []
+        rest = [i for i in idx if i not in pinned]
         chosen = set(rng.sample(rest, min(count - len(pinned), len(rest)))) | set(pinned)
-        while len(chosen) < count:  # pool smaller than target: cycle deterministically
-            chosen.add(rng.randrange(len(pool)))
         ordered = [pool[i] for i in sorted(chosen)]
         return [_fill(t, tokens) for t in ordered]
 
@@ -580,7 +606,7 @@ def _lines_from_text(text: str, beat: str = "escalation") -> list[Line]:
 
 
 def load_script_json(source: str) -> tuple[list[Line], str | None]:
-    """Supports: [str|{text,beat,scene,speaker}], {lines:[...]},
+    """Supports: [str|{text,beat,scene}], {lines:[...]},
     {script|text|story: "..."}, plus an optional {title: "..."}."""
     text = source.strip()
     if text.startswith("{") or text.startswith("["):
@@ -620,16 +646,12 @@ def load_script_json(source: str) -> tuple[list[Line], str | None]:
             if not isinstance(body, str) or not body.strip():
                 raise ValueError(f"script-json line {idx + 1} has no usable text")
             scene = item.get("scene") or item.get("image")
-            speaker = item.get("speaker")
             if scene is not None and not isinstance(scene, str):
                 raise ValueError(f"script-json line {idx + 1} scene must be a string path")
-            if speaker is not None and not isinstance(speaker, str):
-                raise ValueError(f"script-json line {idx + 1} speaker must be a string")
             lines.append(Line(
                 body.strip(),
                 beat=str(item.get("beat") or "escalation"),
                 scene=scene,
-                speaker=speaker,
             ))
         else:
             raise ValueError(
@@ -791,6 +813,59 @@ def timed_word_index(timings: list[WordTiming], at_seconds: float) -> int:
         if at_seconds < t.start + t.duration:
             return i
     return len(timings)
+
+
+def _norm_token(text: str) -> str:
+    """Normalized key for aligning TTS tokens to display words.
+
+    Keeps alphanumerics only, so "mother-in-law" -> "motherinlaw",
+    "don't" -> "dont", "3:00" -> "300" -- matching token streams that split
+    on hyphens/colons/apostrophes.
+    """
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def align_word_timings(words: list[str], timings: list[WordTiming]) -> list[WordTiming]:
+    """Map edge-tts WordBoundary tokens onto display words by normalized text.
+
+    Tokens are accumulated until their combined normalized text covers the
+    next display word, so contractions/numbers/hyphenated words highlighted
+    correctly even when the token count differs from the word count.
+    Returns exactly one timing per display word (zero-duration at the final
+    cursor for words with no remaining token). Idempotent on already-aligned
+    timings.
+    """
+    if not words or not timings:
+        return []
+    aligned: list[WordTiming] = []
+    ti = 0
+    for word in words:
+        key = _norm_token(word)
+        if ti >= len(timings):
+            start = aligned[-1].start + aligned[-1].duration if aligned else timings[0].start
+            aligned.append(WordTiming(word, start, 0.0))
+            continue
+        if not key:
+            t = timings[ti]
+            ti += 1
+            aligned.append(WordTiming(word, t.start, t.duration))
+            continue
+        acc = ""
+        start = timings[ti].start
+        end = start
+        while ti < len(timings):
+            tok = timings[ti]
+            norm = _norm_token(tok.text)
+            if norm and acc and not (key.startswith(acc + norm) or (acc + norm).startswith(key)):
+                break  # this token belongs to a later word
+            if norm:
+                acc += norm
+            end = tok.start + tok.duration
+            ti += 1
+            if len(acc) >= len(key):
+                break
+        aligned.append(WordTiming(word, start, max(0.0, end - start)))
+    return aligned
 
 
 def wrap_words(draw, words: list[str], font, max_width: float) -> list[list[str]]:
@@ -1156,8 +1231,9 @@ def draw_frame_overlays(img, config: RenderConfig, line: Line, local_progress: f
     if current_override is not None:
         current = current_override
     elif timings:
-        span = speech_seconds if speech_seconds else (timings[-1].start + timings[-1].duration)
-        current = min(timed_word_index(timings, local_progress * span), len(words))
+        aligned = align_word_timings(words, timings)
+        span = speech_seconds if speech_seconds else (aligned[-1].start + aligned[-1].duration)
+        current = min(timed_word_index(aligned, local_progress * span), len(words))
     else:  # silent fallback only: character-weighted estimate
         current = karaoke_word_index(words, local_progress)
     emphasis = 1.12 if line.beat in ("hook", "climax", "payoff") else 1.0
@@ -1231,13 +1307,13 @@ def synthesize_line(text: str, config: RenderConfig, out_mp3: Path) -> list[Word
                     duration=float(chunk.get("duration", 0)) / 10_000_000,
                 ))
         out_mp3.write_bytes(b"".join(chunks))
-        return timings
+        return align_word_timings(text.split(), timings)
 
     return asyncio.run(_collect())
 
 
-def _ffmpeg_convert(src: Path, dst: Path, config: RenderConfig, extra: list[str] | None = None) -> None:
-    cmd = [FFMPEG, "-y", "-i", str(src)] + (extra or []) + \
+def _ffmpeg_convert(src: Path, dst: Path, config: RenderConfig) -> None:
+    cmd = [FFMPEG, "-y", "-i", str(src)] + \
           ["-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le"] + thread_args(config.cool) + [str(dst)]
     _run(cmd, f"convert {src.name}")
 
@@ -1251,7 +1327,8 @@ def _silence_wav(path: Path, seconds: float, config: RenderConfig) -> Path:
 
 def mix_audio(segment_wavs: list[Path], output_wav: Path, config: RenderConfig,
               total_seconds: float) -> Path:
-    """Concat narration segments, then (optionally) duck music under it, loudnorm to -14 LUFS."""
+    """Concat narration segments, then (optionally) mix music under it at a reduced
+    weight and apply single-pass loudnorm (target -14 LUFS)."""
     work = output_wav.parent
     list_path = work / "concat.txt"
     # Segments live in `work`; relative names avoid quoting/abs-path breakage.
@@ -1306,6 +1383,16 @@ def build_encode_command(config: RenderConfig, mixed_audio: Path, output: Path) 
     cmd += thread_args(config.cool)
     cmd += ["-movflags", "+faststart", str(output)]
     return cmd
+
+
+def _frame_span(start: float, end: float, fps: int) -> int:
+    """Frames between two timeline points via cumulative boundary rounding.
+
+    Summing per-line round(duration*fps) values lets rounding errors
+    accumulate against the audio timeline; differencing rounded cumulative
+    boundaries keeps total frames == round(total*fps) and starts aligned.
+    """
+    return max(0, round(end * fps) - round(start * fps))
 
 
 # --------------------------------------------------------------------------
@@ -1391,10 +1478,13 @@ def render_short(config: RenderConfig):
                 timings = line_timings[i] if i < len(line_timings) else []
                 # Speech frames: karaoke progress spans speech only, so every
                 # word finishes highlighting before the pause begins.
-                speech_frames = max(1, round(speech_seconds * fps))
+                # Frame counts use cumulative boundary rounding (_frame_span)
+                # so per-line rounding cannot drift from the audio timeline.
+                speech_frames = max(1, _frame_span(elapsed, elapsed + speech_seconds, fps))
+                speech_base_frame = round(elapsed * fps)
                 for f in range(speech_frames):
                     local = f / max(1, speech_frames - 1) if speech_frames > 1 else 0.0
-                    frame_elapsed = elapsed + f / fps
+                    frame_elapsed = (speech_base_frame + f) / fps
                     frame = frame_for(base, config, line, local)
                     frame = draw_frame_overlays(frame, config, line, local, frame_elapsed,
                                                 total_seconds, title,
@@ -1402,9 +1492,11 @@ def render_short(config: RenderConfig):
                     proc.stdin.write(frame.tobytes())
                 # Pause frames: hold the finished caption (no highlight) while
                 # the beat breathes, still advancing title/progress timers.
-                pause_frames = max(0, round(pause_seconds * fps))
+                pause_frames = _frame_span(elapsed + speech_seconds,
+                                           elapsed + speech_seconds + pause_seconds, fps)
+                pause_base_frame = round((elapsed + speech_seconds) * fps)
                 for f in range(pause_frames):
-                    frame_elapsed = elapsed + speech_seconds + f / fps
+                    frame_elapsed = (pause_base_frame + f) / fps
                     frame = frame_for(base, config, line, 1.0)
                     frame = draw_frame_overlays(frame, config, line, 1.0, frame_elapsed,
                                                 total_seconds, title,
@@ -1432,31 +1524,43 @@ def render_short(config: RenderConfig):
 # --------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="render.py", description="Render a shorts-studio Short.")
-    p.add_argument("--preset", default="default", help="Render preset: default|cinematic|fast (default: %(default)s)")
-    p.add_argument("--rule", default="fake-real", help="Premise pack (fake-real|watched|speed-clock) or a free-text world-rule sentence")
-    p.add_argument("--style", choices=["first", "third"], default="first", help="first-person or third-person narration")
-    p.add_argument("--length", choices=["short", "standard", "long"], default="standard", help="Target runtime band (references: ~78s / ~105s / ~140s)")
+    p = argparse.ArgumentParser(
+        prog="render.py",
+        description="Render a shorts-studio Short.",
+    )
+    p.add_argument("--preset", default="default",
+                   help="Render preset: default (720x1280) | cinematic (1080x1920) | fast (540x960)")
+    p.add_argument("--rule", default="fake-real",
+                   help="Premise pack: fake-real | watched | speed-clock, or a free-text world-rule sentence "
+                        "to use as the opening line")
+    p.add_argument("--style", choices=["first", "third"], default="first",
+                   help="Narration person: first-person narrator, or third-person named hero")
+    p.add_argument("--length", choices=["short", "standard", "long"], default="standard",
+                   help="Runtime band (estimated at 150wpm: short ~90-102s, standard ~121-134s, long ~155-167s)")
     p.add_argument("--seed", type=int, default=42, help="Deterministic story/scene seed")
-    p.add_argument("--voice", default=None, help="edge-tts voice (default depends on --style)")
-    p.add_argument("--title", default="My Short", help="Title card + output filename")
+    p.add_argument("--voice", default=None,
+                   help="edge-tts voice, e.g. en-US-EricNeural (default depends on --style)")
+    p.add_argument("--title", default="My Short", help="Title card text and output filename")
     p.add_argument("--script-json", dest="script_json", default=None,
-                   help="Path to script JSON, or an inline JSON string; overrides --rule/--style story generation")
+                   help="Path to a script JSON file (or inline JSON). Supports a plain list of lines, "
+                        "{\"lines\":[...]}, {\"script\":\"...\"}, or lines with beat/scene fields. "
+                        "Overrides --rule story generation.")
     p.add_argument("--cool", "--low-heat", dest="cool", action="store_true",
-                   help="Low-heat render: no 4K scale upscale (caps at 720x1280), single-pass burn, -threads 2")
+                   help="Low-heat render: no 4K scale upscale (caps at 720x1280), "
+                        "single-pass caption burn, -threads 2")
     p.add_argument("--output", default=None, help="Exact output .mp4 path (default: output/<title>.mp4)")
-    p.add_argument("--output-dir", dest="output_dir", default="output")
+    p.add_argument("--output-dir", dest="output_dir", default="output", help="Output directory")
     p.add_argument("--rate", default="+0%", help="edge-tts rate, e.g. +10%% / -5%%")
-    p.add_argument("--music", default=None, help="Optional background music file, ducked under narration")
+    p.add_argument("--music", default=None,
+                   help="Optional background music file, mixed under narration at reduced level")
     p.add_argument("--scenes-dir", dest="scenes_dir", default=None,
-                   help="Folder of per-line scene images (001.jpg, 002.png, ...) to use instead of procedural cards")
-    p.add_argument("--strict", action="store_true", help="Fail if the script-quality lint reports warnings")
+                   help="Folder of per-line scene images (001.jpg, 002.png, ...) instead of procedural cards")
+    p.add_argument("--strict", action="store_true", help="Fail when the script-quality lint warns")
     p.add_argument("--allow-silent-audio", dest="allow_silent_audio", action="store_true",
-                   help="Smoke-test only: silent segments when edge-tts is unreachable")
+                   help="Smoke-test only: silent audio when edge-tts is unreachable")
     p.add_argument("--dry-run", dest="dry_run", action="store_true",
-                   help="Print the render plan + script lint and exit (no ffmpeg/tts needed)")
+                   help="Print the render plan, script stats and lint warnings, then exit (no ffmpeg/tts needed)")
     return p
-
 
 def config_from_args(args: argparse.Namespace) -> RenderConfig:
     return RenderConfig(

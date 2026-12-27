@@ -44,6 +44,7 @@ def _action_map(parser):
                 tuple(a.choices) if a.choices else None,
                 getattr(a, "type", None).__name__ if getattr(a, "type", None) else None,
                 type(a).__name__,
+                a.help,
             )
     return out
 
@@ -264,3 +265,116 @@ def test_preflight_fails_fast_without_ffmpeg(monkeypatch):
 def test_load_font_scales():
     font = load_font(40)
     assert getattr(font, "size", 0) >= 40
+
+
+# ---------------------------------------------------------------------------
+# WordBoundary text alignment (token-count mismatches)
+# ---------------------------------------------------------------------------
+
+def _tok(text, start, dur=0.4):
+    return WordTiming(text, start, dur)
+
+
+def test_align_word_timings_contractions_numbers_hyphens():
+    words = ["Don't", "split", "3:00", "mother-in-law", "clocks"]
+    toks = [_tok(t, i * 0.4) for i, t in enumerate(
+        ["Don", "'t", "split", "3", ":", "00", "mother", "-in", "-law", "clocks"])]
+    aligned = render.align_word_timings(words, toks)
+    assert [a.text for a in aligned] == words
+    assert (aligned[0].start, aligned[0].duration) == (0.0, pytest.approx(0.8))
+    assert (aligned[2].start, aligned[2].duration) == (pytest.approx(1.2), pytest.approx(1.2))
+    assert (aligned[3].start, aligned[3].duration) == (pytest.approx(2.4), pytest.approx(1.2))
+
+
+def test_align_word_timings_fewer_tokens_than_words():
+    aligned = render.align_word_timings(["one", "two", "three"], [_tok("one", 0.0, 0.5)])
+    assert len(aligned) == 3
+    assert aligned[1].duration == 0.0 and aligned[2].duration == 0.0
+
+
+def test_align_word_timings_idempotent():
+    words = ["Hello", "world."]
+    toks = [_tok("Hello", 0.0, 0.5), _tok("world.", 0.5, 0.4)]
+    once = render.align_word_timings(words, toks)
+    twice = render.align_word_timings(words, once)
+    assert [(t.start, t.duration) for t in twice] == [(t.start, t.duration) for t in once]
+
+
+class _FakeCommunicateSplitTokens:
+    def __init__(self, text, voice, rate="+0%"):
+        pass
+
+    async def stream(self):
+        yield {"type": "WordBoundary", "offset": 0, "duration": 3_000_000, "text": "mother"}
+        yield {"type": "audio", "data": b"x"}
+        yield {"type": "WordBoundary", "offset": 3_000_000, "duration": 4_000_000, "text": "-in-law"}
+
+
+def test_synthesize_line_aligns_split_tokens(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "edge_tts", SimpleNamespace(Communicate=_FakeCommunicateSplitTokens))
+    timings = render.synthesize_line("mother-in-law", RenderConfig(voice="v"), tmp_path / "l.mp3")
+    assert len(timings) == 1
+    assert timings[0].text == "mother-in-law"
+    assert timings[0].duration == pytest.approx(0.7)
+
+
+# ---------------------------------------------------------------------------
+# Preflight asset / voice validation
+# ---------------------------------------------------------------------------
+
+def test_preflight_rejects_missing_music_and_scenes_dir(tmp_path):
+    with pytest.raises(ValueError, match="music file not found"):
+        render._preflight(RenderConfig(music=str(tmp_path / "nope.mp3"), allow_silent_audio=True))
+    with pytest.raises(ValueError, match="not a directory"):
+        render._preflight(RenderConfig(scenes_dir=str(tmp_path / "nope"), allow_silent_audio=True))
+
+
+def test_preflight_validates_voice_when_catalogue_available(monkeypatch):
+    async def fake_list_voices():
+        return [{"ShortName": "good-voice"}]
+
+    monkeypatch.setitem(sys.modules, "edge_tts", SimpleNamespace(list_voices=fake_list_voices))
+    monkeypatch.setattr(render, "_VOICE_NAMES_CACHE", None)
+    monkeypatch.setattr(render, "ffmpeg_usable", lambda: True)
+    with pytest.raises(ValueError, match="unknown edge-tts voice"):
+        render._preflight(RenderConfig(voice="bad-voice"))
+    render._preflight(RenderConfig(voice="good-voice"))  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Cumulative frame rounding + take() cap
+# ---------------------------------------------------------------------------
+
+def test_frame_span_cumulative_rounding():
+    spans = [render._frame_span(0.0, 0.15, 10), render._frame_span(0.15, 0.30, 10),
+             render._frame_span(0.30, 0.45, 10)]
+    assert spans == [2, 1, 1]
+    assert sum(spans) == round(0.45 * 10)
+
+
+def test_take_caps_at_pool_size(monkeypatch):
+    pack = render.PREMISES["fake-real"]
+    monkeypatch.setitem(pack, "escalation", ["Only escalation."])
+    monkeypatch.setitem(pack, "climax", ["C1 line.", "C2 line.", "C3 final setup."])
+    lines = build_story(RenderConfig(rule="fake-real", length="long", seed=1))
+    assert [l.text for l in lines if l.beat == "escalation"] == ["Only escalation."]
+    assert len([l for l in lines if l.beat == "climax"]) == 3
+
+
+# ---------------------------------------------------------------------------
+# Real ffmpeg integration: mix graph + probe round-trip (runs in CI)
+# ---------------------------------------------------------------------------
+
+def test_real_mix_and_probe_roundtrip(tmp_path):
+    if not render.ffmpeg_usable():
+        pytest.skip("ffmpeg not available")
+    cfg = RenderConfig(cool=True)
+    music = tmp_path / "music.wav"
+    render._run([render.FFMPEG, "-y", "-f", "lavfi",
+                 "-i", "sine=frequency=220:sample_rate=44100", "-t", "1", "-c:a", "pcm_s16le",
+                 str(music)], "sine music")
+    segs = [render._silence_wav(tmp_path / f"s{i}.wav", 0.8, cfg) for i in range(2)]
+    out = render.mix_audio(segs, tmp_path / "mixed.wav",
+                           RenderConfig(cool=True, music=str(music)), total_seconds=1.6)
+    assert out.is_file() and out.stat().st_size > 0
+    assert render.probe_duration(out) == pytest.approx(1.6, abs=0.2)

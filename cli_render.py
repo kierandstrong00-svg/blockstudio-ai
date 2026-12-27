@@ -6,7 +6,7 @@ with render.build_parser() (render.py doubles as a CLI too).
 
 Story quality bar (see render.py): cold-open world rule, three proof vignettes,
 named hero + sidekick + recurring prop, escalation -> midpoint twist -> climax
--> callback payoff, day->sunset arc, karaoke captions, narrated at -14 LUFS.
+-> callback payoff, day->sunset arc, karaoke captions, single-pass loudnorm (target -14 LUFS).
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--style", choices=["first", "third"], default="first",
                    help="Narration person: first-person narrator, or third-person named hero")
     p.add_argument("--length", choices=["short", "standard", "long"], default="standard",
-                   help="Runtime band matching the references: short ~75s, standard ~105s, long ~140s")
+                   help="Runtime band (estimated at 150wpm: short ~90-102s, standard ~121-134s, long ~155-167s)")
     p.add_argument("--seed", type=int, default=42, help="Deterministic story/scene seed")
     p.add_argument("--voice", default=None,
                    help="edge-tts voice, e.g. en-US-EricNeural (default depends on --style)")
@@ -46,16 +46,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output", default=None, help="Exact output .mp4 path (default: output/<title>.mp4)")
     p.add_argument("--output-dir", dest="output_dir", default="output", help="Output directory")
     p.add_argument("--rate", default="+0%", help="edge-tts rate, e.g. +10%% / -5%%")
-    p.add_argument("--music", default=None, help="Optional background music file to duck under the narration")
+    p.add_argument("--music", default=None,
+                   help="Optional background music file, mixed under narration at reduced level")
     p.add_argument("--scenes-dir", dest="scenes_dir", default=None,
                    help="Folder of per-line scene images (001.jpg, 002.png, ...) instead of procedural cards")
     p.add_argument("--strict", action="store_true", help="Fail when the script-quality lint warns")
     p.add_argument("--allow-silent-audio", dest="allow_silent_audio", action="store_true",
                    help="Smoke-test only: silent audio when edge-tts is unreachable")
     p.add_argument("--dry-run", dest="dry_run", action="store_true",
-                   help="Print the render plan, script stats and lint warnings, then exit")
+                   help="Print the render plan, script stats and lint warnings, then exit (no ffmpeg/tts needed)")
     return p
-
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
