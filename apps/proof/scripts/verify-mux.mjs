@@ -210,6 +210,28 @@ check(
   `${res.durationMs?.toFixed(1)} ms vs ${main.durationMs?.toFixed(1)} ms`,
 );
 
+// Cross-check the *device-side* validator against this known-good file. The app
+// inspects its own output with src/render/validate.ts; if that logic disagreed
+// with reality it would either reject good exports or bless broken ones.
+const validateBundle = join(outDir, 'validate.mjs');
+execFileSync(
+  'npx',
+  ['esbuild', 'src/render/validate.ts', '--bundle', '--format=esm', '--platform=neutral', `--outfile=${validateBundle}`],
+  { stdio: 'pipe' },
+);
+const { inspectMp4 } = await import(validateBundle);
+const inspection = await inspectMp4(new Blob([result.buffer], { type: 'video/mp4' }));
+check('validator accepts the real muxer output', inspection.ok, inspection.error ?? 'ok');
+check('validator finds ftyp/moov/mdat', inspection.hasFtyp && inspection.hasMoov && inspection.hasMdat,
+  inspection.boxes.map((b) => b.type).join(','));
+check(
+  'validator walks exactly to end of file',
+  inspection.boxes.reduce((total, box) => total + box.size, 0) === result.buffer.byteLength,
+  `${inspection.boxes.reduce((total, box) => total + box.size, 0)} of ${result.buffer.byteLength} bytes`,
+);
+const brokenInspection = await inspectMp4(new Blob([new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0])], { type: 'video/mp4' }));
+check('validator rejects a file with no ftyp', !brokenInspection.ok, brokenInspection.error ?? 'accepted (WRONG)');
+
 for (const entry of checks) {
   if (!entry.pass) process.exitCode = 1;
   console.log(`${entry.pass ? 'PASS' : 'FAIL'}  ${entry.name}${entry.detail ? `  [${entry.detail}]` : ''}`);

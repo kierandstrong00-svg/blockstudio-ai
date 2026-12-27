@@ -1,5 +1,18 @@
 // Wire protocol between the UI thread and the render worker.
 
+/**
+ * One narration lip-sync sample, in clip time. Deliberately flat and sorted so
+ * the worker can binary-search it per frame without allocating.
+ */
+export interface VisemeTrackPoint {
+  /** Milliseconds from the first frame. Track is sorted ascending by `t`. */
+  t: number;
+  /** Jaw openness, 0..1. */
+  open: number;
+  /** Mouth widening, 0..1. */
+  wide: number;
+}
+
 export interface JobSpec {
   jobId: string;
   width: number;
@@ -17,6 +30,11 @@ export interface JobSpec {
   /** Mux container: 'mp4' unless the device can only do VP9. */
   container: 'mp4';
   audio: { sampleRate: number; numberOfChannels: number; codec: string | null } | null;
+  /**
+   * Narration lip-sync track. Absent for a silent render, which is why adding it
+   * does not change the behaviour of any existing job.
+   */
+  visemes?: VisemeTrackPoint[] | null;
 }
 
 export interface AudioPayload {

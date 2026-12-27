@@ -7,6 +7,7 @@ import type {
   MainToWorker,
   RawDecoderConfig,
   RenderResult,
+  VisemeTrackPoint,
   WorkerToMain,
 } from './protocol';
 
@@ -166,12 +167,33 @@ async function encodeAudioTrack(
   return { records, config: decoderConfig };
 }
 
+/**
+ * The viseme whose start time is at or before `tMs`, or null before the first.
+ * Binary search: the track is sorted, and this runs once per frame.
+ */
+function visemeAt(track: VisemeTrackPoint[], tMs: number): VisemeTrackPoint | null {
+  let low = 0;
+  let high = track.length - 1;
+  let found = -1;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (track[mid].t <= tMs) {
+      found = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return found >= 0 ? track[found] : null;
+}
+
 async function runRender(
   spec: JobSpec,
   audio: AudioPayload | null,
   resumeFrom: number,
   reset: boolean,
 ): Promise<void> {
+  const visemeTrack = spec.visemes && spec.visemes.length > 0 ? spec.visemes : null;
   const store = await ChunkStore.open(spec.jobId);
   if (reset) {
     await store.reset();
@@ -271,6 +293,12 @@ async function runRender(
       const frameStart = performance.now();
 
       const renderStart = performance.now();
+      // Lip-sync is a function of clip time, not of when rendering happens, so a
+      // resumed render reproduces the same mouth shapes as an uninterrupted one.
+      if (visemeTrack) {
+        const point = visemeAt(visemeTrack, (frame * 1000) / spec.fps);
+        engine.setViseme(point ? point.open : 0, point ? point.wide : 0);
+      }
       engine.renderFrame(frame);
       renderMs += performance.now() - renderStart;
 

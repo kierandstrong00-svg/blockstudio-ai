@@ -3,7 +3,15 @@ import { CapabilityPanel } from './ui/CapabilityPanel';
 import { PreviewCanvas } from './ui/PreviewCanvas';
 import { renderAmbientBed } from './audio/procedural';
 import { CancelledError, RenderClient, readResumeState } from './render/renderClient';
-import type { JobSpec, RenderResult } from './render/protocol';
+import type { AudioPayload, JobSpec, RenderResult } from './render/protocol';
+import {
+  canShareFile,
+  inspectMp4,
+  probePlayback,
+  shareFile,
+  type Mp4Inspection,
+  type PlaybackProbe,
+} from './render/validate';
 import { collectCapabilities, type CapabilityReport } from './lib/capabilities';
 import { synthesizeNarration, visemeAt, type NarrationResult } from './tts/headtts';
 
@@ -49,6 +57,10 @@ export default function App() {
   const [interruption, setInterruption] = useState<{ killedAt: number; resumedFrom: number; ok: boolean } | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
   const [playedOnDevice, setPlayedOnDevice] = useState<boolean | null>(null);
+  const [mp4Check, setMp4Check] = useState<Mp4Inspection | null>(null);
+  const [playback, setPlayback] = useState<PlaybackProbe | null>(null);
+  const [shareStatus, setShareStatus] = useState<string | null>(null);
+  const [narrInExport, setNarrInExport] = useState(true);
   const [playbackNote, setPlaybackNote] = useState('');
   const [notes, setNotes] = useState('');
 
@@ -85,10 +97,13 @@ export default function App() {
   }, []);
 
   const buildSpec = useCallback(
-    (jobId: string): JobSpec | null => {
+    (jobId: string, narr: NarrationResult | null): JobSpec | null => {
       if (!report?.bestVideoCodec) return null;
       const aac = report.audioCodecs.find((codec) => codec.codec === 'mp4a.40.2' && codec.supported);
-      const frames = Math.round(durationSec * 30);
+      // With narration the clip length follows the speech; otherwise the video and
+      // the audio would drift apart at the tail of the take.
+      const seconds = narr ? narr.durationMs / 1000 : durationSec;
+      const frames = Math.max(1, Math.round(seconds * 30));
       return {
         jobId,
         width: TARGET_WIDTH,
@@ -102,7 +117,16 @@ export default function App() {
         videoCodec: report.bestVideoCodec.codec,
         container: 'mp4',
         audio: aac
-          ? { sampleRate: 48000, numberOfChannels: 2, codec: aac.codec }
+          ? {
+              // Must match the PCM we actually hand the encoder, or the audio
+              // track is written with the wrong rate.
+              sampleRate: narr ? narr.audioBuffer.sampleRate : 48000,
+              numberOfChannels: narr ? narr.audioBuffer.numberOfChannels : 2,
+              codec: aac.codec,
+            }
+          : null,
+        visemes: narr
+          ? narr.visemeFrames.map((frame) => ({ t: frame.timeMs, open: frame.open, wide: frame.wide }))
           : null,
       };
     },
@@ -111,7 +135,8 @@ export default function App() {
 
   const startRun = useCallback(
     async (resumeFrom: number, jobId: string, reset: boolean) => {
-      const spec = buildSpec(jobId);
+      const narr = narrInExport && narration ? narration : null;
+      const spec = buildSpec(jobId, narr);
       if (!spec) {
         setRunError('No usable video codec was detected.');
         return;
@@ -127,20 +152,41 @@ export default function App() {
         setResumePoint(null);
         setInterruption(null);
         setPlayedOnDevice(null);
+        setMp4Check(null);
+        setPlayback(null);
+        setShareStatus(null);
       }
 
       const client = clientRef.current ?? new RenderClient();
       clientRef.current = client;
 
-      let audio = null;
+      let audio: AudioPayload | null = null;
       if (reset) {
-        try {
-          pushLog('rendering procedural audio bed…');
-          const bed = await renderAmbientBed(durationSec, 48000);
-          audio = bed;
-          pushLog(`audio bed ready: ${bed.channels[0].length} frames @ ${bed.sampleRate} Hz`);
-        } catch (err) {
-          pushLog(`audio bed failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (narr) {
+          // The narration IS the soundtrack: real speech, and the viseme track in
+          // the spec animates the mouth against it.
+          const buffer = narr.audioBuffer;
+          const channels: Float32Array[] = [];
+          for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
+            channels.push(new Float32Array(buffer.getChannelData(channel)));
+          }
+          audio = {
+            sampleRate: buffer.sampleRate,
+            numberOfChannels: buffer.numberOfChannels,
+            channels,
+          };
+          pushLog(
+            `narration audio: ${channels[0].length} frames @ ${buffer.sampleRate} Hz, ${narr.visemeFrames.length} visemes`,
+          );
+        } else {
+          try {
+            pushLog('rendering procedural audio bed…');
+            const bed = await renderAmbientBed(durationSec, 48000);
+            audio = bed;
+            pushLog(`audio bed ready: ${bed.channels[0].length} frames @ ${bed.sampleRate} Hz`);
+          } catch (err) {
+            pushLog(`audio bed failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
       }
 
@@ -175,6 +221,25 @@ export default function App() {
         });
         setResult(rendered);
         setPhase('done');
+
+        // Prove the artefact we just produced, rather than trusting the encoder.
+        pushLog('inspecting the muxed file…');
+        const [inspection, playbackProbe] = await Promise.all([
+          inspectMp4(rendered.blob),
+          probePlayback(rendered.blob),
+        ]);
+        setMp4Check(inspection);
+        setPlayback(playbackProbe);
+        pushLog(
+          inspection.ok
+            ? `mp4 structure ok: ${inspection.boxes.map((box) => box.type).join(' → ')}`
+            : `mp4 structure FAILED: ${inspection.error}`,
+        );
+        pushLog(
+          playbackProbe.ok
+            ? `browser decode ok: ${playbackProbe.width}×${playbackProbe.height}, ${playbackProbe.durationSec?.toFixed(2)} s, seek=${playbackProbe.seekable}`
+            : `browser decode FAILED: ${playbackProbe.error}`,
+        );
         pushLog(`done: ${formatBytes(rendered.bytes)} in ${formatSeconds(rendered.msPerFrame * rendered.totalFrames)}`);
         if (resumeFrom > 0) {
           setInterruption((prev) => (prev ? { ...prev, ok: true } : { killedAt: resumeFrom, resumedFrom: resumeFrom, ok: true }));
@@ -192,7 +257,7 @@ export default function App() {
         }
       }
     },
-    [buildSpec, durationSec, pushLog],
+    [buildSpec, durationSec, narration, narrInExport, pushLog],
   );
 
   const handleStart = useCallback(() => {
@@ -290,6 +355,11 @@ export default function App() {
         viewport: { width: window.innerWidth, height: window.innerHeight },
       },
       capabilities: report,
+      exportIntegrity: {
+        narrationInExport: narrInExport && narration !== null,
+        mp4: mp4Check,
+        browserDecode: playback,
+      },
       benchmark: result
         ? {
             spec,
@@ -331,7 +401,21 @@ export default function App() {
       userNotes: notes,
       logTail: logs.slice(-40),
     };
-  }, [checkpoints, interruption, logs, narration, notes, playedOnDevice, playbackNote, rendererInfo, report, result]);
+  }, [
+    checkpoints,
+    interruption,
+    logs,
+    mp4Check,
+    narrInExport,
+    narration,
+    notes,
+    playback,
+    playedOnDevice,
+    playbackNote,
+    rendererInfo,
+    report,
+    result,
+  ]);
 
   const downloadReport = useCallback(() => {
     const payload = JSON.stringify(buildReportObject(), null, 2);
@@ -409,6 +493,24 @@ export default function App() {
       lines.push(`     sample: ${narration.visemeFrames.slice(0, 8).map((f) => `${f.viseme}@${Math.round(f.timeMs)}ms`).join(' ')}`);
       lines.push(`     words: ${narration.words.slice(0, 8).map((w) => `${w.word}@${Math.round(w.timeMs)}`).join(' ')}`);
     }
+    lines.push(
+      `  1b. MP4 structure: ${
+        mp4Check
+          ? mp4Check.ok
+            ? `VALID - boxes ${mp4Check.boxes.map((b) => b.type).join('>')} - brands ${mp4Check.brands.slice(0, 3).join('/')}`
+            : `INVALID - ${mp4Check.error}`
+          : 'not checked'
+      }`,
+    );
+    lines.push(
+      `  1c. Browser decode: ${
+        playback
+          ? playback.ok
+            ? `${playback.width}x${playback.height} - ${playback.durationSec?.toFixed(2)}s - seek=${playback.seekable}`
+            : `FAILED - ${playback.error}`
+          : 'not checked'
+      } - narration in export: ${narrInExport && narration ? 'YES' : 'no'}`,
+    );
     lines.push(`  6. Browser report: included below / in the JSON`);
     lines.push('');
     if (checkpoints.length) lines.push(`Checkpoints reached: ${checkpoints.join(', ')}`);
@@ -420,9 +522,12 @@ export default function App() {
   }, [
     checkpoints,
     interruption,
+    mp4Check,
     narrError,
+    narrInExport,
     narration,
     notes,
+    playback,
     playedOnDevice,
     playbackNote,
     rendererInfo,
@@ -509,7 +614,13 @@ export default function App() {
               <option value={15}>15 s (450 frames)</option>
             </select>
           </span>
-        </div>
+                  {narrInExport && narration && (
+            <p className="note">
+              Ignored while narration is included: the clip length follows the speech
+              ({(narration.durationMs / 1000).toFixed(2)} s).
+            </p>
+          )}
+</div>
         <div className="field">
           <span className="k">Post-processing overlay</span>
           <span className="v">
@@ -652,6 +763,45 @@ export default function App() {
           <a href={videoUrl} download={`blockstudio-m1-${Date.now()}.mp4`}>
             <button style={{ width: '100%', marginTop: 10 }}>Save MP4 to device</button>
           </a>
+          {videoUrl && result && canShareFile(result.blob, 'blockstudio-m1.mp4') && (
+            <button
+              style={{ width: '100%', marginTop: 8 }}
+              onClick={async () => {
+                const outcome = await shareFile(result.blob, `blockstudio-m1-${Date.now()}.mp4`);
+                setShareStatus(
+                  outcome === 'shared'
+                    ? 'shared - open it in your gallery player to confirm it plays outside the browser'
+                    : outcome === 'cancelled'
+                      ? 'share cancelled'
+                      : 'this browser cannot share files; use Save MP4 to device',
+                );
+              }}
+            >
+              Share / open in gallery player
+            </button>
+          )}
+          {shareStatus && <p className="note">{shareStatus}</p>}
+
+          <div className="stats" style={{ marginTop: 12 }}>
+            <div className="stat">
+              <div className="label">MP4 structure</div>
+              <div className="value">
+                {mp4Check ? (mp4Check.ok ? 'valid' : 'invalid') : 'not checked'}
+              </div>
+            </div>
+            <div className="stat">
+              <div className="label">Browser decode</div>
+              <div className="value">
+                {playback ? (playback.ok ? `${playback.width}x${playback.height}` : 'failed') : 'not checked'}
+              </div>
+            </div>
+            <div className="stat">
+              <div className="label">Seekable</div>
+              <div className="value">{playback ? (playback.seekable ? 'yes' : 'no') : 'not checked'}</div>
+            </div>
+          </div>
+          {mp4Check && !mp4Check.ok && <p className="note warn">MP4 problem: {mp4Check.error}</p>}
+          {playback && !playback.ok && <p className="note warn">Decode problem: {playback.error}</p>}
         </section>
       )}
 
@@ -674,6 +824,15 @@ export default function App() {
             Play
           </button>
         </div>
+        <label className="note" style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10 }}>
+          <input
+            type="checkbox"
+            checked={narrInExport}
+            disabled={!narration}
+            onChange={(event) => setNarrInExport(event.target.checked)}
+          />
+          Include narration audio + lip-sync in the export
+        </label>
         {narrStatus && <p className="note">{narrStatus}</p>}
         {narrError && <p className="note warn">{narrError}</p>}
 
