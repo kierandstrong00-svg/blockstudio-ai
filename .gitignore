@@ -6,3 +6,4 @@ bin/
 !.env.example
 .venv/
 output/.work*/
+.tts-cache/

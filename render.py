@@ -16,15 +16,18 @@ Reference format (Bloxy Productions / "In This Town" style long Shorts):
 
 Pipeline: script (built-in premise packs, a free-text --rule, or --script-json)
 -> per-line edge-tts -> wav segments + beat pauses -> audio mix (optional weighted
-music mix + single-pass loudnorm) -> Pillow scene cards (blocky figures, per-line location,
-prop icon, camera move) with karaoke captions drawn in -> ONE ffmpeg encode
-that pipes raw frames + mixed audio to libx264/aac.
+music mix (optional per-beat SFX hooks) + single-pass loudnorm) -> Pillow scene cards
+(blocky figures, per-line location, prop icon, deterministic camera move, beat-boundary
+crossfades) with karaoke captions drawn in -> ONE ffmpeg encode that pipes raw frames +
+mixed audio to libx264/aac. Sidecars (manifest.json + captions.srt) are written next to
+the mp4.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import importlib
 import json
 import math
@@ -114,12 +117,22 @@ def ffmpeg_usable() -> bool:
 _VOICE_NAMES_CACHE: set[str] | None = None
 
 
-def _preflight(config: "RenderConfig") -> None:
+def _preflight(config: "RenderConfig", lines: list["Line"] | None = None) -> None:
     """Fail fast on missing assets/Pillow/edge-tts/ffmpeg BEFORE any TTS calls."""
     if config.music and not Path(config.music).is_file():
         raise ValueError(f"--music file not found: {config.music}")
     if config.scenes_dir and not Path(config.scenes_dir).is_dir():
         raise ValueError(f"--scenes-dir is not a directory: {config.scenes_dir}")
+    if config.sfx_dir and not Path(config.sfx_dir).is_dir():
+        raise ValueError(f"--sfx-dir is not a directory: {config.sfx_dir}")
+    if config.strict and config.sfx_dir and lines:
+        # --strict enforces SFX existence; without --strict missing SFX
+        # files are simply skipped in the mix (non-fatal).
+        missing = missing_sfx_beats(lines, Path(config.sfx_dir))
+        if missing:
+            raise ValueError(
+                "--strict: missing per-beat SFX files in "
+                f"{config.sfx_dir}: " + ", ".join(f"{b}.wav/.mp3" for b in missing))
     try:
         for mod in ("PIL.Image", "PIL.ImageDraw", "PIL.ImageFont"):
             importlib.import_module(mod)
@@ -188,13 +201,61 @@ COOL_MAX_WIDTH, COOL_MAX_HEIGHT = 720, 1280
 
 # Lengths target the reference runtime band (78-163s), not 30s toy shorts.
 # Word bands are calibrated to the premise templates; at a conservative
-# 150wpm estimate built-in packs run short ~90-102s, standard ~121-134s,
-# long ~155-167s (actual runtime varies with voice/rate; lint guards 172s).
+# 150wpm estimate built-in packs run punchy ~54-61s, short ~90-102s,
+# standard ~121-134s, long ~155-167s (actual runtime varies with
+# voice/rate; lint guards 172s). Optional proofs/intro/payoff counts let
+# punchy trim the fixed beats too; absent keys mean "whole pool".
 LENGTHS = {
+    "punchy":   {"words": (110, 165), "escalation": 1,  "climax": 2,
+                 "proofs": 2, "intro": 1, "payoff": 1},
     "short":    {"words": (180, 255), "escalation": 4,  "climax": 2},
     "standard": {"words": (250, 330), "escalation": 8,  "climax": 4},
     "long":     {"words": (315, 415), "escalation": 12, "climax": 6},
 }
+
+# Beats that get an optional SFX hook at their first line (see mix_audio).
+SFX_BEATS = ("hook", "midpoint", "climax", "payoff")
+SFX_EXTS = ("wav", "mp3", "ogg")
+SFX_VOLUME = 0.55
+
+
+def sfx_file_for(beat: str, sfx_dir: Path) -> Path | None:
+    """Existing SFX file for a beat (hook.wav/.mp3/.ogg), or None."""
+    for ext in SFX_EXTS:
+        cand = sfx_dir / f"{beat}.{ext}"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def missing_sfx_beats(lines: list["Line"], sfx_dir: Path) -> list[str]:
+    """SFX beats present in the script but missing a file in sfx_dir."""
+    present = [b for b in SFX_BEATS if any(l.beat == b for l in lines)]
+    return [b for b in present if sfx_file_for(b, sfx_dir) is None]
+
+
+def sfx_events_for(lines: list["Line"], line_durations: list[float],
+                   pauses: list[float], sfx_dir: str | Path | None,
+                   ) -> list[tuple[float, Path]]:
+    """(start_seconds, file) hooks at the first line of each SFX beat.
+
+    Missing files are skipped (non-fatal); --strict enforces existence in
+    _preflight before rendering starts.
+    """
+    if not sfx_dir:
+        return []
+    folder = Path(sfx_dir)
+    events: list[tuple[float, Path]] = []
+    elapsed = 0.0
+    prev_beat: str | None = None
+    for i, line in enumerate(lines):
+        if line.beat in SFX_BEATS and line.beat != prev_beat:
+            found = sfx_file_for(line.beat, folder)
+            if found is not None:
+                events.append((elapsed, found))
+        prev_beat = line.beat
+        elapsed += (line_durations[i] if i < len(line_durations) else 0.0) +                    (pauses[i] if i < len(pauses) else 0.0)
+    return events
 
 BEAT_PAUSE = {
     "hook": 0.35, "proof": 0.18, "intro": 0.22, "escalation": 0.18,
@@ -242,7 +303,7 @@ class RenderConfig:
     preset: str = "default"
     rule: str = "fake-real"
     style: str = "first"           # first | third
-    length: str = "standard"       # short | standard | long
+    length: str = "standard"       # punchy | short | standard | long
     seed: int = 42
     voice: str | None = None
     title: str = "My Short"
@@ -252,7 +313,9 @@ class RenderConfig:
     output_dir: str = "output"
     rate: str = "+0%"
     music: str | None = None        # optional background music file (mixed under narration)
-    scenes_dir: str | None = None   # optional folder of scene images 001.jpg, 002.png, ...
+    scenes_dir: str | None = None   # optional folder of per-line scene assets 001.jpg / 001.mp4, ...
+    sfx_dir: str | None = None      # optional folder of per-beat SFX (hook.wav, climax.mp3, ...)
+    tts_cache_dir: str | None = None  # optional speech+timings cache keyed by voice+text hash
     strict: bool = False            # fail on script-quality lint warnings
     allow_silent_audio: bool = False  # smoke-test fallback when edge-tts is unreachable
     dry_run: bool = False
@@ -586,13 +649,20 @@ def build_story(config: RenderConfig) -> list[Line]:
         ordered = [pool[i] for i in sorted(chosen)]
         return [_fill(t, tokens) for t in ordered]
 
+    def take_or_all(pool: list[str], count: int, must_include_last: int = 0) -> list[str]:
+        # Whole-pool counts must not consume RNG, or seeded stories for the
+        # existing lengths would change; only trimmed pools (punchy) sample.
+        if count >= len(pool):
+            return [_fill(t, tokens) for t in pool]
+        return take(pool, count, must_include_last=must_include_last)
+
     lines: list[Line] = [Line(_fill(pack["rule"], tokens), beat="hook")]
-    lines += [Line(t, beat="proof") for t in [_fill(p, tokens) for p in pack["proofs"]]]
-    lines += [Line(t, beat="intro") for t in [_fill(p, tokens) for p in pack["intro"]]]
+    lines += [Line(t, beat="proof") for t in take_or_all(pack["proofs"], spec.get("proofs", len(pack["proofs"])))]
+    lines += [Line(t, beat="intro") for t in take_or_all(pack["intro"], spec.get("intro", len(pack["intro"])))]
     lines += [Line(t, beat="escalation") for t in take(pack["escalation"], spec["escalation"])]
     lines += [Line(t, beat="midpoint") for t in [_fill(p, tokens) for p in pack["midpoint"]]]
     lines += [Line(t, beat="climax") for t in take(pack["climax"], spec["climax"], must_include_last=2)]
-    lines += [Line(t, beat="payoff") for t in [_fill(p, tokens) for p in pack["payoff"]]]
+    lines += [Line(t, beat="payoff") for t in take_or_all(pack["payoff"], spec.get("payoff", len(pack["payoff"])), must_include_last=1)]
     return lines
 
 
@@ -905,10 +975,14 @@ def load_font(size: int):
         return ImageFont.load_default()
 
 
+TITLE_CARD_SECONDS = 2.2   # hook title card: beat 0 only, first 2.2s only
+CROSSFADE_SECONDS = 0.18   # beat-boundary crossfade; same-beat lines hard-cut
+
+
 def draw_karaoke_caption(draw, words: list[str], current: int, center_x: float, bottom_y: float,
                          font, max_width: float = 10**9,
                          fill_spoken=(255, 255, 255), fill_current=(255, 209, 0),
-                         fill_upcoming=(205, 212, 225)):
+                         fill_upcoming=(228, 234, 246)):
     """Draw wrapped caption lines ending at bottom_y; current word highlighted."""
     if not words:
         return
@@ -923,6 +997,14 @@ def draw_karaoke_caption(draw, words: list[str], current: int, center_x: float, 
         x = center_x - row_w / 2
         for word in row:
             color = fill_current if idx == current else fill_spoken if idx < current else fill_upcoming
+            if idx == current:
+                # high-contrast pill behind the active word (gold outline)
+                word_w = draw.textlength(word, font=font)
+                pad = max(4, int(line_h * 0.14))
+                draw.rounded_rectangle(
+                    [x - pad, y - stroke, x + word_w + pad, y + line_h - stroke],
+                    radius=int(line_h * 0.24), fill=(8, 8, 12, 225),
+                    outline=(255, 209, 0, 255), width=max(2, stroke // 2))
             draw.text((x, y), word, font=font, fill=color, stroke_width=stroke, stroke_fill=(10, 10, 14))
             x += draw.textlength(word + " ", font=font)
             idx += 1
@@ -1066,8 +1148,20 @@ def _draw_chair_prop(draw, cx, base_y, unit):
     draw.rectangle([cx + unit * 0.20, seat_y, cx + unit * 0.30, base_y], fill=red)
 
 
-def scene_image_for(line: Line, index: int, config: RenderConfig, script_dir: Path | None) -> Path | None:
-    """Real rendered scene (e.g. a Roblox screenshot) beats the procedural card."""
+IMAGE_EXTS = ("jpg", "jpeg", "png", "webp")
+VIDEO_EXTS = ("mp4", "mov", "mkv", "webm")
+
+
+def _is_video_asset(path: Path) -> bool:
+    return path.suffix.lower().lstrip(".") in VIDEO_EXTS
+
+
+def scene_asset_for(line: Line, index: int, config: RenderConfig, script_dir: Path | None) -> Path | None:
+    """Per-line scene asset: an image or a video clip beats the procedural card.
+
+    Lookup order: the line's own `scene` path, then scenes-dir stems
+    (001.*, index 0-based fallback 000.*), images before video clips.
+    """
     candidates: list[Path] = []
     if line.scene:
         p = Path(line.scene)
@@ -1076,13 +1170,38 @@ def scene_image_for(line: Line, index: int, config: RenderConfig, script_dir: Pa
             candidates.append(script_dir / p)
     if config.scenes_dir:
         folder = Path(config.scenes_dir)
-        for ext in ("jpg", "jpeg", "png", "webp"):
+        for ext in IMAGE_EXTS + VIDEO_EXTS:
             candidates.append(folder / f"{index + 1:03d}.{ext}")
             candidates.append(folder / f"{index}.{ext}")
     for c in candidates:
         if c.is_file():
             return c
     return None
+
+
+def scene_image_for(line: Line, index: int, config: RenderConfig, script_dir: Path | None) -> Path | None:
+    """Back-compat image-only lookup (video clips resolve via scene_asset_for)."""
+    asset = scene_asset_for(line, index, config, script_dir)
+    return asset if (asset is not None and not _is_video_asset(asset)) else None
+
+
+def _extract_scene_frames(asset: Path, dest_dir: Path, config: RenderConfig,
+                          seconds: float) -> list[Path]:
+    """Loop a video clip into per-frame PNGs at canvas size (cover-crop).
+
+    The clip loops (-stream_loop) so short B-roll covers the whole line;
+    scale with force_original_aspect_ratio=increase + centre crop is the
+    ffmpeg cover-fit equivalent of PIL's ImageOps.fit.
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    w, h = config.canvas()
+    vf = (f"fps={config.fps()},scale={w}:{h}:force_original_aspect_ratio=increase,"
+          f"crop={w}:{h},setsar=1")
+    cmd = [FFMPEG, "-y", "-stream_loop", "-1", "-i", str(asset),
+           "-t", f"{max(seconds, 0.1):.3f}", "-vf", vf] + \
+          thread_args(config.cool) + [str(dest_dir / "f%04d.png")]
+    _run(cmd, f"extract scene clip {asset.name}")
+    return sorted(dest_dir.glob("f*.png"))
 
 
 def _cover_image(path: Path, w: int, h: int):
@@ -1184,36 +1303,78 @@ def render_scene_base(line: Line, config: RenderConfig, index: int, global_progr
     return img
 
 
-def frame_for(base, config: RenderConfig, line: Line, local_progress: float):
-    """Ken-Burns style crop/zoom of the cached scene card for this frame."""
+@dataclass
+class CameraMove:
+    """Deterministic per-line camera path (zoom/pan fractions + shake)."""
+    zoom_start: float
+    zoom_end: float
+    pan_x_start: float   # fraction of canvas width, offset from centre
+    pan_x_end: float
+    pan_y_start: float   # fraction of canvas height, offset from centre
+    pan_y_end: float
+    shake_amp: float = 0.0  # fraction of canvas width (punchline micro-shake)
+
+
+def camera_move_for(line: Line, index: int, seed: int) -> CameraMove:
+    """Seeded zoom direction/pan per line; climax/payoff punches in + shakes."""
+    rng = random.Random(f"camera:{seed}:{index}:{line.beat}")
+    if line.beat in ("climax", "payoff"):
+        zlo, zhi = 1.10, 1.24
+    elif line.beat in ("midpoint", "intro"):
+        zlo, zhi = 1.04, 1.14
+    else:
+        zlo, zhi = 1.00, 1.09
+    span = rng.uniform(0.04, 0.10)
+    if rng.random() < 0.5:      # zoom in
+        z0, z1 = zlo, min(zhi, zlo + span)
+    else:                       # zoom out (toward zlo, never below 1.0)
+        z1, z0 = zhi, max(1.0, zhi - span)
+    px0 = rng.uniform(-0.03, 0.03)
+    py0 = rng.uniform(-0.02, 0.02)
+    px1 = max(-0.06, min(0.06, px0 + rng.uniform(-0.05, 0.05)))
+    py1 = max(-0.04, min(0.04, py0 + rng.uniform(-0.03, 0.03)))
+    shake = rng.uniform(0.002, 0.005) if line.beat in ("climax", "payoff") else 0.0
+    return CameraMove(z0, z1, px0, px1, py0, py1, shake)
+
+
+def apply_camera_motion(base, move: CameraMove, local_progress: float, frame_index: int = 0):
+    """Crop/zoom/pan `base` along `move`; output always canvas-sized, in-bounds."""
     from PIL import Image
 
     w, h = base.size
-    if line.beat in ("climax", "payoff"):
-        z0, z1 = 1.10, 1.24
-    elif line.beat in ("midpoint", "intro"):
-        z0, z1 = 1.04, 1.14
-    else:
-        z0, z1 = 1.00, 1.09
-    zoom = z0 + (z1 - z0) * local_progress
-    cw, ch = w / zoom, h / zoom
-    cx = w / 2 + (local_progress - 0.5) * w * 0.04
-    cy = h / 2 + (local_progress - 0.5) * h * 0.02
-    box = [max(0, cx - cw / 2), max(0, cy - ch / 2), min(w, cx + cw / 2), min(h, cy + ch / 2)]
-    return base.crop(box).resize((w, h), Image.LANCZOS)
+    t = min(1.0, max(0.0, local_progress))
+    zoom = max(1.0, move.zoom_start + (move.zoom_end - move.zoom_start) * t)
+    cw, ch = max(1, round(w / zoom)), max(1, round(h / zoom))
+    cx = w / 2 + (move.pan_x_start + (move.pan_x_end - move.pan_x_start) * t) * w
+    cy = h / 2 + (move.pan_y_start + (move.pan_y_end - move.pan_y_start) * t) * h
+    if move.shake_amp > 0:
+        amp = move.shake_amp * w * (0.4 + 0.6 * t)
+        cx += amp * math.sin(frame_index * 2.399963)
+        cy += 0.7 * amp * math.cos(frame_index * 3.111111)
+    left = int(round(max(0, min(w - cw, cx - cw / 2))))
+    top = int(round(max(0, min(h - ch, cy - ch / 2))))
+    return base.crop((left, top, left + cw, top + ch)).resize((w, h), Image.LANCZOS)
+
+
+def frame_for(base, config: RenderConfig, line: Line, local_progress: float,
+              frame_index: int = 0, index: int = 0, move: CameraMove | None = None):
+    """One frame of `base` under this line's deterministic camera move."""
+    return apply_camera_motion(base, move or camera_move_for(line, index, config.seed),
+                               local_progress, frame_index)
 
 
 def draw_frame_overlays(img, config: RenderConfig, line: Line, local_progress: float,
                         global_elapsed: float, global_total: float, title: str,
                         timings: list[WordTiming] | None = None,
                         speech_seconds: float | None = None,
-                        current_override: int | None = None):
+                        current_override: int | None = None,
+                        line_index: int = 0):
     from PIL import ImageDraw
 
     draw = ImageDraw.Draw(img, "RGBA")
     w, h = img.size
-    # title card over the cold open (first ~2.5s), like the reference title beats
-    if global_elapsed < 2.5 and title:
+    # Hook title card strictly on beat 0 (first line, 0..TITLE_CARD_SECONDS).
+    if line_index == 0 and global_elapsed < TITLE_CARD_SECONDS and title:
         title_size = max(30, int(w * 0.095))
         font_title = load_font(title_size)
         while title_size > 24 and draw.textlength(title, font=font_title) > w * 0.82:
@@ -1246,7 +1407,8 @@ def draw_frame_overlays(img, config: RenderConfig, line: Line, local_progress: f
     pad_x, pad_y = w * 0.035, line_h * 0.18
     draw.rounded_rectangle([max(4, w / 2 - block_w / 2 - pad_x), block_top - pad_y,
                             min(w - 4, w / 2 + block_w / 2 + pad_x), h * 0.965],
-                           radius=int(w * 0.03), fill=(0, 0, 0, 115))
+                           radius=int(w * 0.03), fill=(0, 0, 0, 185),
+                           outline=(255, 255, 255, 70), width=2)
     draw_karaoke_caption(draw, words, current, w / 2, h * 0.955, font, max_width=w * 0.86)
     # progress bar
     frac = min(1.0, global_elapsed / max(1.0, global_total))
@@ -1285,12 +1447,33 @@ def probe_duration(path: Path) -> float | None:
         return _duration_from_ffmpeg_stderr(path)
 
 
+def tts_cache_key(text: str, config: RenderConfig) -> str:
+    """Stable cache key: sha256 of voice|rate|text (CI caches this folder)."""
+    return hashlib.sha256(f"{config.voice}|{config.rate}|{text}".encode()).hexdigest()
+
+
 def synthesize_line(text: str, config: RenderConfig, out_mp3: Path) -> list[WordTiming]:
     """Synthesize one line via edge-tts, returning real WordBoundary timings.
 
     Uses Communicate.stream() (not .save()) so karaoke can highlight the word
-    actually being spoken. Offsets/durations arrive in 100ns ticks.
+    actually being spoken. Offsets/durations arrive in 100ns ticks. With
+    --tts-cache-dir the mp3 + aligned timings are cached by voice+text hash
+    and reused without a network call.
     """
+    cache_dir = Path(config.tts_cache_dir) if config.tts_cache_dir else None
+    cache_key = tts_cache_key(text, config) if cache_dir else None
+    if cache_dir is not None and cache_key:
+        hit_mp3 = cache_dir / f"{cache_key}.mp3"
+        hit_json = cache_dir / f"{cache_key}.json"
+        if hit_mp3.is_file() and hit_json.is_file():
+            try:
+                cached = [WordTiming(str(d["text"]), float(d["start"]), float(d["duration"]))
+                          for d in json.loads(hit_json.read_text(encoding="utf-8"))]
+                out_mp3.write_bytes(hit_mp3.read_bytes())
+                return align_word_timings(text.split(), cached)
+            except Exception:
+                pass  # corrupt cache entry: fall through and re-synthesize
+
     import edge_tts
 
     async def _collect() -> list[WordTiming]:
@@ -1309,7 +1492,17 @@ def synthesize_line(text: str, config: RenderConfig, out_mp3: Path) -> list[Word
         out_mp3.write_bytes(b"".join(chunks))
         return align_word_timings(text.split(), timings)
 
-    return asyncio.run(_collect())
+    timings = asyncio.run(_collect())
+    if cache_dir is not None and cache_key:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (cache_dir / f"{cache_key}.mp3").write_bytes(out_mp3.read_bytes())
+            (cache_dir / f"{cache_key}.json").write_text(json.dumps(
+                [{"text": t.text, "start": t.start, "duration": t.duration}
+                 for t in timings]), encoding="utf-8")
+        except OSError:
+            pass  # cache is an optimization only; never fail a render on it
+    return timings
 
 
 def _ffmpeg_convert(src: Path, dst: Path, config: RenderConfig) -> None:
@@ -1326,9 +1519,16 @@ def _silence_wav(path: Path, seconds: float, config: RenderConfig) -> Path:
 
 
 def mix_audio(segment_wavs: list[Path], output_wav: Path, config: RenderConfig,
-              total_seconds: float) -> Path:
+              total_seconds: float,
+              sfx_events: list[tuple[float, Path]] | None = None) -> Path:
     """Concat narration segments, then (optionally) mix music under it at a reduced
-    weight and apply single-pass loudnorm (target -14 LUFS)."""
+    weight and apply single-pass loudnorm (target -14 LUFS).
+
+    `sfx_events` are (start_seconds, file) per-beat hooks (see sfx_events_for);
+    missing files are skipped silently -- --strict enforces existence earlier
+    in _preflight. SFX stems are mono-downmixed, delayed to their beat
+    boundary, and weighted below the voice in the same amix.
+    """
     work = output_wav.parent
     list_path = work / "concat.txt"
     # Segments live in `work`; relative names avoid quoting/abs-path breakage.
@@ -1340,18 +1540,45 @@ def mix_audio(segment_wavs: list[Path], output_wav: Path, config: RenderConfig,
 
     loudnorm = "loudnorm=I=-14:TP=-1.5:LRA=11"
     fade_start = max(0.0, total_seconds - 3.0)
-    if config.music and Path(config.music).is_file():
-        # Voice is the FIRST amix input and duration=first, with the music
-        # looped infinitely underneath: the mix ends when the narration ends.
-        # Fades live on the MUSIC stem only; the voice goes to loudnorm unfaded
-        # so the final payoff line is never attenuated. weights do the ducking.
-        filt = (f"[1:a]volume=1.0[v];"
-                f"[0:a]afade=t=in:st=0:d=1,afade=t=out:st={fade_start:.3f}:d=3[m];"
-                f"[v][m]amix=inputs=2:duration=first:dropout_transition=2:normalize=0:weights=1 0.16,"
-                f"{loudnorm}[a]")
-        cmd = [FFMPEG, "-y", "-stream_loop", "-1", "-i", str(config.music), "-i", str(voice_wav),
-               "-filter_complex", filt, "-map", "[a]", "-t", f"{total_seconds:.3f}",
-               "-ar", "44100", "-ac", "1",
+    music_path = config.music if (config.music and Path(config.music).is_file()) else None
+    resolved_sfx = [(float(t), Path(pth)) for t, pth in (sfx_events or [])
+                    if Path(pth).is_file()]
+    if music_path or resolved_sfx:
+        # Voice is the FIRST amix input (duration=first). Fades live on the
+        # MUSIC stem only; the voice goes to loudnorm unfaded so the final
+        # payoff line is never attenuated. weights do the ducking.
+        inputs: list[str] = []
+        if music_path:
+            inputs += ["-stream_loop", "-1", "-i", str(music_path)]
+            music_idx, voice_idx = 0, 1
+        else:
+            music_idx, voice_idx = None, 0
+        inputs += ["-i", str(voice_wav)]
+        sfx_indices: list[int] = []
+        for _t, pth in resolved_sfx:
+            sfx_indices.append(voice_idx + 1 + len(sfx_indices))
+            inputs += ["-i", str(pth)]
+        filters = [f"[{voice_idx}:a]volume=1.0[v]"]
+        stems = ["[v]"]
+        weights = ["1"]
+        if music_path:
+            filters.append(f"[{music_idx}:a]afade=t=in:st=0:d=1,afade=t=out:st={fade_start:.3f}:d=3[m]")
+            stems.append("[m]")
+            weights.append("0.16")
+        for k, (at, _pth) in enumerate(resolved_sfx):
+            delay_ms = int(round(at * 1000))
+            filters.append(
+                f"[{sfx_indices[k]}:a]aresample=44100,"
+                f"aformat=sample_fmts=fltp:channel_layouts=mono,"
+                f"adelay={delay_ms},volume={SFX_VOLUME}[s{k}]")
+            stems.append(f"[s{k}]")
+            weights.append("0.5")
+        filters.append(
+            f"{''.join(stems)}amix=inputs={len(stems)}:duration=first:"
+            f"dropout_transition=2:normalize=0:weights={' '.join(weights)},{loudnorm}[a]")
+        cmd = [FFMPEG, "-y"] + inputs + \
+              ["-filter_complex", ";".join(filters), "-map", "[a]",
+               "-t", f"{total_seconds:.3f}", "-ar", "44100", "-ac", "1",
                "-c:a", "pcm_s16le"] + thread_args(config.cool) + [str(output_wav)]
     else:
         filt = loudnorm  # no narration fade: the payoff line must land at full level
@@ -1396,6 +1623,74 @@ def _frame_span(start: float, end: float, fps: int) -> int:
 
 
 # --------------------------------------------------------------------------
+# Sidecar export: manifest.json (aligned timings) + captions.srt
+# --------------------------------------------------------------------------
+
+def _srt_timestamp(seconds: float) -> str:
+    total_ms = max(0, int(round(seconds * 1000)))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def write_sidecars(output_path: Path, config: RenderConfig, title: str,
+                   lines: list[Line], line_timings: list[list[WordTiming]],
+                   line_durations: list[float], pauses: list[float],
+                   total_seconds: float) -> tuple[Path, Path]:
+    """Write manifest.json + captions.srt next to the mp4; return both paths.
+
+    Manifest word timings are the aligned WordBoundary timings shifted to
+    absolute timeline seconds, so consumers never re-derive karaoke state.
+    SRT cues span each line's speech + following beat pause.
+    """
+    manifest_path = output_path.with_name("manifest.json")
+    srt_path = output_path.with_name("captions.srt")
+    entries: list[dict] = []
+    cues: list[str] = []
+    elapsed = 0.0
+    for i, line in enumerate(lines):
+        speech = line_durations[i] if i < len(line_durations) else 0.0
+        pause = pauses[i] if i < len(pauses) else 0.0
+        aligned = align_word_timings(
+            line.text.split(),
+            line_timings[i] if i < len(line_timings) else [])
+        entries.append({
+            "index": i,
+            "beat": line.beat,
+            "text": line.text,
+            "start": round(elapsed, 3),
+            "speech_seconds": round(speech, 3),
+            "pause_seconds": round(pause, 3),
+            "end": round(elapsed + speech + pause, 3),
+            "words": [{"text": w.text,
+                       "start": round(elapsed + w.start, 3),
+                       "duration": round(w.duration, 3)} for w in aligned],
+        })
+        cues.append(f"{i + 1}\n{_srt_timestamp(elapsed)} --> "
+                    f"{_srt_timestamp(elapsed + speech + pause)}\n{line.text}\n")
+        elapsed += speech + pause
+    width, height = config.canvas()
+    manifest = {
+        "title": title,
+        "rule": config.rule,
+        "style": config.style,
+        "length": config.length,
+        "preset": config.resolved_preset_name(),
+        "seed": config.seed,
+        "voice": config.voice,
+        "fps": config.fps(),
+        "width": width,
+        "height": height,
+        "duration_seconds": round(total_seconds, 3),
+        "lines": entries,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    srt_path.write_text("\n".join(cues), encoding="utf-8")
+    return manifest_path, srt_path
+
+
+# --------------------------------------------------------------------------
 # Top level
 # --------------------------------------------------------------------------
 
@@ -1408,7 +1703,7 @@ def render_short(config: RenderConfig):
     if config.dry_run:
         return plan
 
-    _preflight(config)
+    _preflight(config, lines)
 
     output = config.output_path()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1455,7 +1750,9 @@ def render_short(config: RenderConfig):
         pauses = [BEAT_PAUSE.get(l.beat, DEFAULT_PAUSE) if i < len(lines) - 1 else 0.0
                   for i, l in enumerate(lines)]
         total_seconds = sum(line_durations) + sum(pauses)
-        mixed = mix_audio(segment_wavs, work / "mixed.wav", config, total_seconds)
+        events = sfx_events_for(lines, line_durations, pauses, config.sfx_dir)
+        mixed = mix_audio(segment_wavs, work / "mixed.wav", config, total_seconds,
+                          sfx_events=events)
         mixed_duration = probe_duration(mixed)
         if mixed_duration is not None and abs(mixed_duration - total_seconds) > max(1.0, 0.02 * total_seconds):
             raise RuntimeError(
@@ -1469,12 +1766,39 @@ def render_short(config: RenderConfig):
         fps = config.fps()
         try:
             elapsed = 0.0
+            prev_base = None   # previous line's final base image (crossfades)
+            prev_beat: str | None = None
             for i, line in enumerate(lines):
                 speech_seconds = line_durations[i]
                 pause_seconds = pauses[i]
                 global_progress = elapsed / max(1.0, total_seconds)
-                image_path = scene_image_for(line, i, config, script_dir)
-                base = render_scene_base(line, config, i, global_progress, image_path)
+                asset = scene_asset_for(line, i, config, script_dir)
+                video_frames: list[Path] = []
+                if asset is not None and _is_video_asset(asset):
+                    try:
+                        video_frames = _extract_scene_frames(
+                            asset, work / f"scene{i:03d}", config,
+                            speech_seconds + pause_seconds)
+                    except Exception as exc:  # unusable clip -> procedural card
+                        print(f"warning: scene clip {asset} unusable ({exc}); "
+                              "using procedural card", file=sys.stderr)
+                        video_frames = []
+                base = None
+                if not video_frames:
+                    base = render_scene_base(
+                        line, config, i, global_progress,
+                        asset if (asset is not None and not _is_video_asset(asset)) else None)
+
+                def _base_at(local_seconds: float, _frames=video_frames, _base=base):
+                    if _frames:
+                        from PIL import Image as _Image
+                        fi = max(0, min(int(local_seconds * fps), len(_frames) - 1))
+                        with _Image.open(_frames[fi]) as im:
+                            return im.convert("RGB").copy()
+                    return _base
+
+                move = camera_move_for(line, i, config.seed)
+                beat_boundary = prev_beat is not None and line.beat != prev_beat
                 timings = line_timings[i] if i < len(line_timings) else []
                 # Speech frames: karaoke progress spans speech only, so every
                 # word finishes highlighting before the pause begins.
@@ -1485,10 +1809,19 @@ def render_short(config: RenderConfig):
                 for f in range(speech_frames):
                     local = f / max(1, speech_frames - 1) if speech_frames > 1 else 0.0
                     frame_elapsed = (speech_base_frame + f) / fps
-                    frame = frame_for(base, config, line, local)
+                    frame_base = _base_at(f / fps)
+                    if beat_boundary and prev_base is not None and f / fps < CROSSFADE_SECONDS:
+                        from PIL import Image as _Image
+                        alpha = (f / fps) / CROSSFADE_SECONDS
+                        prev_sized = prev_base if prev_base.size == frame_base.size else \
+                            prev_base.resize(frame_base.size, _Image.LANCZOS)
+                        frame_base = _Image.blend(prev_sized, frame_base, alpha)
+                    frame = frame_for(frame_base, config, line, local,
+                                      frame_index=speech_base_frame + f, index=i, move=move)
                     frame = draw_frame_overlays(frame, config, line, local, frame_elapsed,
                                                 total_seconds, title,
-                                                timings=timings, speech_seconds=speech_seconds)
+                                                timings=timings, speech_seconds=speech_seconds,
+                                                line_index=i)
                     proc.stdin.write(frame.tobytes())
                 # Pause frames: hold the finished caption (no highlight) while
                 # the beat breathes, still advancing title/progress timers.
@@ -1497,12 +1830,16 @@ def render_short(config: RenderConfig):
                 pause_base_frame = round((elapsed + speech_seconds) * fps)
                 for f in range(pause_frames):
                     frame_elapsed = (pause_base_frame + f) / fps
-                    frame = frame_for(base, config, line, 1.0)
+                    frame = frame_for(_base_at(speech_seconds + f / fps), config, line, 1.0,
+                                      frame_index=pause_base_frame + f, index=i, move=move)
                     frame = draw_frame_overlays(frame, config, line, 1.0, frame_elapsed,
                                                 total_seconds, title,
                                                 timings=timings, speech_seconds=speech_seconds,
-                                                current_override=len(line.text.split()))
+                                                current_override=len(line.text.split()),
+                                                line_index=i)
                     proc.stdin.write(frame.tobytes())
+                prev_base = _base_at(speech_seconds + pause_seconds)
+                prev_beat = line.beat
                 elapsed += speech_seconds + pause_seconds
         except BrokenPipeError:
             err = proc.stderr.read().decode(errors="ignore") if proc.stderr else ""
@@ -1516,6 +1853,8 @@ def render_short(config: RenderConfig):
 
     if not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError(f"render produced no output at {output}")
+    write_sidecars(output, config, title, lines, line_timings, line_durations,
+                   pauses, total_seconds)
     return output
 
 
@@ -1535,8 +1874,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "to use as the opening line")
     p.add_argument("--style", choices=["first", "third"], default="first",
                    help="Narration person: first-person narrator, or third-person named hero")
-    p.add_argument("--length", choices=["short", "standard", "long"], default="standard",
-                   help="Runtime band (estimated at 150wpm: short ~90-102s, standard ~121-134s, long ~155-167s)")
+    p.add_argument("--length", choices=["punchy", "short", "standard", "long"], default="standard",
+                   help="Runtime band (estimated at 150wpm: punchy ~45-65s, short ~90-102s, "
+                        "standard ~121-134s, long ~155-167s)")
     p.add_argument("--seed", type=int, default=42, help="Deterministic story/scene seed")
     p.add_argument("--voice", default=None,
                    help="edge-tts voice, e.g. en-US-EricNeural (default depends on --style)")
@@ -1554,7 +1894,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--music", default=None,
                    help="Optional background music file, mixed under narration at reduced level")
     p.add_argument("--scenes-dir", dest="scenes_dir", default=None,
-                   help="Folder of per-line scene images (001.jpg, 002.png, ...) instead of procedural cards")
+                   help="Folder of per-line scene assets (001.jpg, 002.png, 001.mp4, ...; images or "
+                        "video clips, cover-cropped to canvas) instead of procedural cards")
+    p.add_argument("--sfx-dir", dest="sfx_dir", default=None,
+                   help="Folder of optional per-beat SFX files (hook.wav, midpoint.mp3, climax.wav, "
+                        "payoff.wav) mixed at beat boundaries; missing files are skipped unless --strict")
+    p.add_argument("--tts-cache-dir", dest="tts_cache_dir", default=None,
+                   help="Cache synthesized speech + WordBoundary timings keyed by voice+text hash")
     p.add_argument("--strict", action="store_true", help="Fail when the script-quality lint warns")
     p.add_argument("--allow-silent-audio", dest="allow_silent_audio", action="store_true",
                    help="Smoke-test only: silent audio when edge-tts is unreachable")
@@ -1567,7 +1913,8 @@ def config_from_args(args: argparse.Namespace) -> RenderConfig:
         preset=args.preset, rule=args.rule, style=args.style, length=args.length,
         seed=args.seed, voice=args.voice, title=args.title, script_json=args.script_json,
         cool=args.cool, output=args.output, output_dir=args.output_dir, rate=args.rate,
-        music=args.music, scenes_dir=args.scenes_dir, strict=args.strict,
+        music=args.music, scenes_dir=args.scenes_dir, sfx_dir=args.sfx_dir,
+        tts_cache_dir=args.tts_cache_dir, strict=args.strict,
         allow_silent_audio=args.allow_silent_audio, dry_run=args.dry_run,
     )
 

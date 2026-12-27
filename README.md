@@ -16,7 +16,7 @@ and Ash's "In This Town" speed-clock Short):
 3. **Named hero + named sidekick + one recurring prop** (hat / little red chair / speed dial)
 4. **Escalation → midpoint twist → climax → payoff** that callbacks the opening
 5. **Day → sunset → dusk** visual arc, with the sun going down as the trigger
-6. Runtime in the reference band: short ≈90–102s, standard ≈121–134s, long ≈155–167s (150wpm estimates; actual varies with voice/rate)
+6. Runtime in the reference band: punchy ≈45–65s, short ≈90–102s, standard ≈121–134s, long ≈155–167s (150wpm estimates; actual varies with voice/rate)
 
 ## Usage
 
@@ -42,9 +42,10 @@ python cli_render.py --dry-run --rule speed-clock --style first --length short
 single-pass caption burn, ultrafast x264, `-threads 2`.
 
 Options: `--preset default|cinematic|fast`, `--style first|third`,
-`--length short|standard|long`, `--seed`, `--voice` (edge-tts; default depends
+`--length punchy|short|standard|long`, `--seed`, `--voice` (edge-tts; default depends
 on style), `--rate`, `--music FILE` (mixed under narration at reduced level; loudnorm target −14 LUFS, single-pass),
-`--scenes-dir DIR` (per-line images `001.jpg`, `002.png`, …), `--strict`
+`--scenes-dir DIR` (per-line images `001.jpg`, `002.png`, … or video clips `001.mp4`, looped and cover-cropped),
+`--sfx-dir DIR` (optional per-beat SFX `hook.wav`, `climax.mp3`, …; skipped if missing unless `--strict`), `--strict`
 (fail on lint warnings), `--output` / `--output-dir` (default `output/<title>.mp4`).
 
 ## Quality gates
@@ -61,10 +62,12 @@ timings (character-weight estimation only for silent-audio fallback).
 
 .github/workflows/make_short.yml` is a `workflow_dispatch` that installs
 ffmpeg + fonts-dejavu-core and the pinned `requirements.txt` on `ubuntu-latest`,
-runs `cli_render.py` with the dispatched inputs (including optional `music`
-and `scenes_dir` repo-relative paths; low-heat by default), and uploads
-`output/*.mp4` as the `short-video` artifact (7-day retention, actions pinned
-to commit SHAs). `.github/workflows/ci.yml` runs the pytest suite on PRs.
+runs `cli_render.py` with the dispatched inputs (including optional `music`,
+`scenes_dir` and `sfx_dir` repo-relative paths; low-heat by default), caches
+pip downloads and TTS speech/timings, and uploads `output/*.mp4` plus the
+`manifest.json`/`captions.srt` sidecars as the `short-video` artifact
+(7-day retention, actions pinned to commit SHAs; pip/TTS caches keyed
+separately). `.github/workflows/ci.yml` runs the pytest suite on PRs.
 
 ## ffmpeg resolution
 
