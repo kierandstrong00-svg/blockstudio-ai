@@ -26,9 +26,10 @@ on:
           - third
         default: first
       length:
-        description: "Runtime band estimated (short ~90-102s, standard ~121-134s, long ~155-167s)"
+        description: "Runtime band estimated (punchy ~45-65s, short ~90-102s, standard ~121-134s, long ~155-167s)"
         type: choice
         options:
+          - punchy
           - short
           - standard
           - long
@@ -54,7 +55,11 @@ on:
         type: string
         default: ""
       scenes_dir:
-        description: "Optional repo-relative folder of per-line scene images (001.jpg, ...; blank = procedural cards)"
+        description: "Optional repo-relative folder of per-line scene assets (001.jpg / 001.mp4, ...; blank = procedural cards)"
+        type: string
+        default: ""
+      sfx_dir:
+        description: "Optional repo-relative folder of per-beat SFX (hook.wav, climax.mp3, ...; blank = none)"
         type: string
         default: ""
       cool:
@@ -84,9 +89,28 @@ jobs:
           sudo apt-get install -y ffmpeg fonts-dejavu-core
           ffmpeg -version | head -1
 
+      - name: Cache pip downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
       - name: Install Python dependencies
         run: |
           python -m pip install -r requirements.txt
+
+      - name: Cache TTS speech + timings
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .tts-cache
+          # Per-line files inside are keyed by sha256(voice|rate|text); the
+          # workflow key scopes restoration by the requested voice.
+          key: tts-${{ inputs.voice || 'default' }}-${{ hashFiles('requirements.txt', 'cli_render.py', 'render.py') }}
+          restore-keys: |
+            tts-${{ inputs.voice || 'default' }}-
+            tts-
 
       - name: Render short
         env:
@@ -103,17 +127,19 @@ jobs:
           COOL: ${{ inputs.cool }}
           MUSIC: ${{ inputs.music }}
           SCENES_DIR: ${{ inputs.scenes_dir }}
+          SFX_DIR: ${{ inputs.sfx_dir }}
         run: |
           if ! [[ "$SEED" =~ ^-?[0-9]+$ ]]; then
             echo "seed must be an integer, got: $SEED" >&2
             exit 1
           fi
           ARGS=(--preset "$PRESET" --rule "$RULE" --style "$STYLE"
-                --length "$LENGTH" --seed "$SEED" --title "$TITLE")
+                --length "$LENGTH" --seed "$SEED" --title "$TITLE" --tts-cache-dir .tts-cache)
           if [ -n "$VOICE" ]; then ARGS+=(--voice "$VOICE"); fi
           if [ -n "$SCRIPT_JSON" ]; then ARGS+=(--script-json "$SCRIPT_JSON"); fi
           if [ -n "$MUSIC" ]; then ARGS+=(--music "$MUSIC"); fi
           if [ -n "$SCENES_DIR" ]; then ARGS+=(--scenes-dir "$SCENES_DIR"); fi
+          if [ -n "$SFX_DIR" ]; then ARGS+=(--sfx-dir "$SFX_DIR"); fi
           if [ "$COOL" = "true" ]; then ARGS+=(--cool); fi
           python cli_render.py "${ARGS[@]}"
           ls -lh output/
@@ -122,6 +148,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: short-video
-          path: output/*.mp4
+          path: |
+            output/*.mp4
+            output/manifest.json
+            output/captions.srt
           if-no-files-found: error
           retention-days: 7

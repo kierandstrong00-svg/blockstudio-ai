@@ -30,8 +30,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "to use as the opening line")
     p.add_argument("--style", choices=["first", "third"], default="first",
                    help="Narration person: first-person narrator, or third-person named hero")
-    p.add_argument("--length", choices=["short", "standard", "long"], default="standard",
-                   help="Runtime band (estimated at 150wpm: short ~90-102s, standard ~121-134s, long ~155-167s)")
+    p.add_argument("--length", choices=["punchy", "short", "standard", "long"], default="standard",
+                   help="Runtime band (estimated at 150wpm: punchy ~45-65s, short ~90-102s, "
+                        "standard ~121-134s, long ~155-167s)")
     p.add_argument("--seed", type=int, default=42, help="Deterministic story/scene seed")
     p.add_argument("--voice", default=None,
                    help="edge-tts voice, e.g. en-US-EricNeural (default depends on --style)")
@@ -49,7 +50,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--music", default=None,
                    help="Optional background music file, mixed under narration at reduced level")
     p.add_argument("--scenes-dir", dest="scenes_dir", default=None,
-                   help="Folder of per-line scene images (001.jpg, 002.png, ...) instead of procedural cards")
+                   help="Folder of per-line scene assets (001.jpg, 002.png, 001.mp4, ...; images or "
+                        "video clips, cover-cropped to canvas) instead of procedural cards")
+    p.add_argument("--sfx-dir", dest="sfx_dir", default=None,
+                   help="Folder of optional per-beat SFX files (hook.wav, midpoint.mp3, climax.wav, "
+                        "payoff.wav) mixed at beat boundaries; missing files are skipped unless --strict")
+    p.add_argument("--tts-cache-dir", dest="tts_cache_dir", default=None,
+                   help="Cache synthesized speech + WordBoundary timings keyed by voice+text hash")
     p.add_argument("--strict", action="store_true", help="Fail when the script-quality lint warns")
     p.add_argument("--allow-silent-audio", dest="allow_silent_audio", action="store_true",
                    help="Smoke-test only: silent audio when edge-tts is unreachable")
@@ -74,6 +81,8 @@ def main(argv: list[str] | None = None) -> int:
         rate=args.rate,
         music=args.music,
         scenes_dir=args.scenes_dir,
+        sfx_dir=args.sfx_dir,
+        tts_cache_dir=args.tts_cache_dir,
         strict=args.strict,
         allow_silent_audio=args.allow_silent_audio,
         dry_run=args.dry_run,
