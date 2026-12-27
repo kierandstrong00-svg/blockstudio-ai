@@ -208,7 +208,9 @@ async function runRender(
   }
 
   const canvas = new OffscreenCanvas(spec.width, spec.height);
-  const story = getStory(spec.storyId ?? 'clocks');
+  // An explicit story wins: it may be a script the user wrote in the app or one
+  // recompiled against a narration track.
+  const story = spec.story ?? getStory(spec.storyId ?? 'clocks');
   const engine: StageFrameEngine = createStageEngine({
     story,
     canvas,

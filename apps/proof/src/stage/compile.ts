@@ -40,6 +40,8 @@ const FPS = 30;
 const SPLIT_THRESHOLD_MS = 3600;
 const CROSSFADE_MS = 700;
 const MIN_LINE_MS = 1500;
+/** Air between the end of a spoken line and the next cut. */
+const NARRATION_TAIL_MS = 260;
 
 const CAMERA_ROTATION: CameraPresetId[] = ['wide', 'medium', 'closeup', 'overShoulder', 'lowAngle', 'orbit'];
 
@@ -237,11 +239,25 @@ function buildScene(
   };
 }
 
-export function compileStory(script: StoryScript): Story {
+/**
+ * Compile a script into a story.
+ *
+ * `measuredMs` is the narration's actual per-line duration, when it exists.
+ * Passing it is what makes speech and picture the same thing: every beat is
+ * exactly as long as the line takes to say, so a caption cannot drift away from
+ * the voice. Without it, durations are estimated from word count at the
+ * measured pace of the reference format.
+ */
+export function compileStory(script: StoryScript, measuredMs?: number[]): Story {
   const wpm = script.wpm ?? DEFAULT_WPM;
-  const durations = script.lines.map((line) => {
-    const measured = (wordsIn(line.text) / wpm) * 60_000;
-    const requested = line.seconds !== undefined ? line.seconds * 1000 : measured;
+  const durations = script.lines.map((line, index) => {
+    const measured = measuredMs?.[index];
+    if (measured !== undefined && Number.isFinite(measured)) {
+      // A beat the camera can sit on: the speech plus a breath, never a flash.
+      return Math.max(MIN_LINE_MS, Math.round(measured + NARRATION_TAIL_MS));
+    }
+    const estimate = (wordsIn(line.text) / wpm) * 60_000;
+    const requested = line.seconds !== undefined ? line.seconds * 1000 : estimate;
     return Math.max(MIN_LINE_MS, Math.round(requested));
   });
 

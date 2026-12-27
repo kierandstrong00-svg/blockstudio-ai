@@ -98,14 +98,27 @@ function concatBuffers(context: AudioContext, buffers: AudioBuffer[]): AudioBuff
 }
 
 export interface NarrationOptions {
-  text: string;
+  /** Only used by the one-shot helper; sessions synthesise per call. */
+  text?: string;
   voice?: string;
   trace?: boolean;
   onProgress?: (message: string) => void;
 }
 
-export async function synthesizeNarration(options: NarrationOptions): Promise<NarrationResult> {
-  const { text, voice = 'af_bella', onProgress = () => undefined } = options;
+export interface NarrationSession {
+  /** Synthesise one line. Reuses the connected model. */
+  synthesize(text: string): Promise<NarrationResult>;
+  close(): void;
+}
+
+/**
+ * Connect once, synthesise many lines.
+ *
+ * The model is tens of megabytes; reconnecting per line would re-initialise it
+ * for every sentence of a story. One session per narration run.
+ */
+export async function openNarrationSession(options: NarrationOptions): Promise<NarrationSession> {
+  const { voice = 'af_bella', onProgress = () => undefined } = options;
   const root = baseUrl();
 
   // Web Audio is required by HeadTTS to decode its own output to AudioBuffer.
@@ -123,8 +136,12 @@ export async function synthesizeNarration(options: NarrationOptions): Promise<Na
       // from a CDN at runtime.
       workerModule: `${root}headtts/modules/worker-tts.mjs`,
       dictionaryURL: `${root}headtts/dictionaries`,
+      // The model repo publishes model_q8f16.onnx (86 MB) and
+      // model_quantized.onnx (92 MB). Requesting fp32 would be a 326 MB
+      // download and uint8 a 177 MB one, which is why these are pinned rather
+      // than left at library defaults.
       dtypeWebgpu: 'q8f16',
-      dtypeWasm: 'uint8',
+      dtypeWasm: 'q8',
       voices: [voice],
       languages: ['en-us'],
       splitSentences: true,
@@ -139,7 +156,7 @@ export async function synthesizeNarration(options: NarrationOptions): Promise<Na
     null,
     (event) => {
       const detail = (event as ProgressEvent & { loaded?: number; total?: number }).loaded ?? 0;
-      onProgress(`loading model… ${(detail / 1e6).toFixed(1)} MB`);
+      onProgress(`loading model\u2026 ${(detail / 1e6).toFixed(1)} MB`);
     },
     (error) => {
       onProgress(`connect error: ${String(error)}`);
@@ -154,73 +171,87 @@ export async function synthesizeNarration(options: NarrationOptions): Promise<Na
     // synthesize() carries the voice itself.
   }
 
-  const synthStart = performance.now();
-  const response = await tts.synthesize({ input: text, voice });
-  const synthMs = performance.now() - synthStart;
+  const synthesize = async (text: string): Promise<NarrationResult> => {
+    const synthStart = performance.now();
+    const response = await tts.synthesize({ input: text, voice });
+    const synthMs = performance.now() - synthStart;
 
-  const messages: HeadTTSAudioMessage[] = Array.isArray(response) ? response : [response];
-  const withAudio = messages.filter((message) => message?.audio instanceof AudioBuffer);
-  if (withAudio.length === 0) {
-    audioCtx.close().catch(() => undefined);
-    throw new Error('HeadTTS returned no audio buffer');
-  }
+    const messages: HeadTTSAudioMessage[] = Array.isArray(response) ? response : [response];
+    const withAudio = messages.filter((message) => message?.audio instanceof AudioBuffer);
+    if (withAudio.length === 0) throw new Error('HeadTTS returned no audio buffer');
 
-  const buffers = withAudio.map((message) => message.audio as AudioBuffer);
-  const audioBuffer = concatBuffers(audioCtx, buffers);
+    const buffers = withAudio.map((message) => message.audio as AudioBuffer);
+    const audioBuffer = concatBuffers(audioCtx, buffers);
 
-  const visemes: string[] = [];
-  const visemeFrames: VisemeFrame[] = [];
-  const words: WordTiming[] = [];
+    const visemes: string[] = [];
+    const visemeFrames: VisemeFrame[] = [];
+    const words: WordTiming[] = [];
 
-  let offsetMs = 0;
-  for (const message of withAudio) {
-    const names = message.visemes ?? [];
-    const times = message.vtimes ?? [];
-    const durations = message.vdurations ?? [];
-    for (let i = 0; i < names.length; i += 1) {
-      const start = (times[i] ?? 0) + offsetMs;
-      const duration = durations[i] ?? 0;
-      const viseme = names[i];
-      visemes.push(viseme);
-      visemeFrames.push({
-        timeMs: start,
-        durationMs: duration,
-        viseme,
-        open: OPEN_WEIGHT[viseme] ?? 0.2,
-        wide: WIDE_WEIGHT[viseme] ?? 0.2,
-      });
+    let offsetMs = 0;
+    for (const message of withAudio) {
+      const names = message.visemes ?? [];
+      const times = message.vtimes ?? [];
+      const durations = message.vdurations ?? [];
+      for (let i = 0; i < names.length; i += 1) {
+        const start = (times[i] ?? 0) + offsetMs;
+        const duration = durations[i] ?? 0;
+        const viseme = names[i];
+        visemes.push(viseme);
+        visemeFrames.push({
+          timeMs: start,
+          durationMs: duration,
+          viseme,
+          open: OPEN_WEIGHT[viseme] ?? 0.2,
+          wide: WIDE_WEIGHT[viseme] ?? 0.2,
+        });
+      }
+      const wordList = message.words ?? [];
+      const wordTimes = message.wtimes ?? [];
+      const wordDurations = message.wdurations ?? [];
+      for (let i = 0; i < wordList.length; i += 1) {
+        words.push({
+          word: wordList[i],
+          timeMs: (wordTimes[i] ?? 0) + offsetMs,
+          durationMs: wordDurations[i] ?? 0,
+        });
+      }
+      offsetMs += (message.audio?.duration ?? 0) * 1000;
     }
-    const wordList = message.words ?? [];
-    const wordTimes = message.wtimes ?? [];
-    const wordDurations = message.wdurations ?? [];
-    for (let i = 0; i < wordList.length; i += 1) {
-      words.push({
-        word: wordList[i],
-        timeMs: (wordTimes[i] ?? 0) + offsetMs,
-        durationMs: wordDurations[i] ?? 0,
-      });
-    }
-    offsetMs += (message.audio?.duration ?? 0) * 1000;
-  }
 
-  const visemesValid =
-    visemeFrames.length > 0 &&
-    visemes.every((name) => typeof name === 'string' && name.length > 0) &&
-    visemeFrames.every((frame) => Number.isFinite(frame.timeMs));
+    const visemesValid =
+      visemeFrames.length > 0 &&
+      visemes.every((name) => typeof name === 'string' && name.length > 0) &&
+      visemeFrames.every((frame) => Number.isFinite(frame.timeMs));
 
-  audioCtx.close().catch(() => undefined);
+    return {
+      audioBuffer,
+      visemes,
+      visemeFrames,
+      words,
+      durationMs: audioBuffer.duration * 1000,
+      utterances: withAudio.length,
+      modelConnectMs,
+      synthMs,
+      visemesValid,
+    };
+  };
 
   return {
-    audioBuffer,
-    visemes,
-    visemeFrames,
-    words,
-    durationMs: audioBuffer.duration * 1000,
-    utterances: withAudio.length,
-    modelConnectMs,
-    synthMs,
-    visemesValid,
+    synthesize,
+    close() {
+      audioCtx.close().catch(() => undefined);
+    },
   };
+}
+
+/** One-shot convenience: connect, speak, close. */
+export async function synthesizeNarration(options: NarrationOptions): Promise<NarrationResult> {
+  const session = await openNarrationSession(options);
+  try {
+    return await session.synthesize(options.text ?? '');
+  } finally {
+    session.close();
+  }
 }
 
 /** Viseme active at a playback time, for driving the preview mouth. */

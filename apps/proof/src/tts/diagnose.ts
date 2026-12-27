@@ -28,6 +28,12 @@ export interface DiagnosticReport {
 
 const TRANSFORMERS_CDN = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3';
 const VOICES_BASE = 'https://huggingface.co/met4citizen/Kokoro-82M-v1.0-ONNX-HeadTTS/resolve/main/voices';
+const MODEL_BASE = 'https://huggingface.co/met4citizen/Kokoro-82M-v1.0-ONNX-HeadTTS/resolve/main/onnx';
+/** The two weights this app asks for, and their real sizes in the model repo. */
+const MODEL_FILES = [
+  { dtype: 'q8f16 (webgpu)', file: 'model_q8f16.onnx', mb: 86.1 },
+  { dtype: 'q8 (wasm)', file: 'model_quantized.onnx', mb: 92.4 },
+];
 
 async function timed(
   name: string,
@@ -138,7 +144,18 @@ export async function runTtsDiagnostic(
     }),
   );
 
-  // 6. The real thing: synthesise a short sentence through the actual wrapper.
+  // 6. The weights themselves. Asking for a dtype the repo does not publish is
+  // a 404 that looks exactly like "narration is broken".
+  for (const model of MODEL_FILES) {
+    push(
+      await timed(`model weights ${model.dtype}`, async () => {
+        const result = await reach(`${MODEL_BASE}/${model.file}`, 'HEAD');
+        return { ok: result.ok, detail: `${result.detail} · expected ${model.mb} MB` };
+      }),
+    );
+  }
+
+  // 7. The real thing: synthesise a short sentence through the actual wrapper.
   push(
     await timed('synthesise a sentence', async () => {
       let last = '';

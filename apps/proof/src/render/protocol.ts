@@ -1,5 +1,7 @@
 // Wire protocol between the UI thread and the render worker.
 
+import type { Story } from '../stage/types';
+
 /**
  * One narration lip-sync sample, in clip time. Deliberately flat and sorted so
  * the worker can binary-search it per frame without allocating.
@@ -37,6 +39,12 @@ export interface JobSpec {
   visemes?: VisemeTrackPoint[] | null;
   /** Which story to render. Resolved by the worker from the story shelf. */
   storyId?: string;
+  /**
+   * The story to render, in full. Sent when the story is not on the shelf —
+   * a script the user wrote, or one recompiled to a narration track. Plain data,
+   * so it survives structured cloning into the worker.
+   */
+  story?: Story | null;
 }
 
 export interface AudioPayload {

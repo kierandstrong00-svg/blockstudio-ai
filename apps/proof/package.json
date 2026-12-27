@@ -12,7 +12,9 @@
     "typecheck": "tsc --noEmit",
     "verify:mux": "node scripts/verify-mux.mjs",
     "build:pages": "node scripts/sync-headtts.mjs && vite build --base=/blockstudio-ai/",
-    "verify:story": "node scripts/verify-story.mjs"
+    "verify:story": "node scripts/verify-story.mjs",
+    "verify:narration": "node scripts/verify-narration.mjs",
+    "verify:all": "npm run verify:story && npm run verify:narration && npm run verify:mux"
   },
   "dependencies": {
     "@met4citizen/headtts": "^2.0.0",

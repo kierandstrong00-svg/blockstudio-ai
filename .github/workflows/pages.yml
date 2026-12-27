@@ -42,6 +42,12 @@ jobs:
       - name: Install
         working-directory: apps/proof
         run: npm ci --no-audit --no-fund
+      - name: Story, caption and narration tests
+        working-directory: apps/proof
+        run: |
+          npm run verify:story
+          npm run verify:narration
+          npm run verify:mux
       - name: Build (project-site base path)
         working-directory: apps/proof
         run: npm run build:pages
@@ -149,8 +155,8 @@ jobs:
 
           # 2. The hashed bundles named by the document itself.
           html=$(curl -sSL --retry 6 --retry-delay 15 --retry-all-errors --max-time 30 "$BASE/")
-          printf '%s' "$html" | grep -qi '<title>BLOCKSTUDIO M1' \
-            || { echo "::error::document title is not the M1 harness"; fail=1; }
+          printf '%s' "$html" | grep -qi '<title>BLOCKSTUDIO' \
+            || { echo "::error::document title is missing"; fail=1; }
 
           js=$(printf '%s' "$html" | grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' | head -1)
           css=$(printf '%s' "$html" | grep -oE 'assets/index-[A-Za-z0-9_-]+\.css' | head -1)

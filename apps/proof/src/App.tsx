@@ -15,8 +15,11 @@ import {
 import { collectCapabilities, type CapabilityReport } from './lib/capabilities';
 import { synthesizeNarration, visemeAt, type NarrationResult } from './tts/headtts';
 import { runTtsDiagnostic, type DiagnosticStage } from './tts/diagnose';
-import { getStory, STORY_OPTIONS } from './stage/stories';
+import { StoryStudio } from './ui/StoryStudio';
+import { getScript, getStory } from './stage/stories';
 import { validateStory } from './stage/director';
+import type { Story, StoryScript } from './stage/types';
+import { narrateScript } from './tts/storyNarration';
 
 type Phase = 'idle' | 'running' | 'paused' | 'done' | 'error';
 
@@ -43,6 +46,12 @@ export default function App() {
 
   const [durationSec, setDurationSec] = useState(30);
   const [storyId, setStoryId] = useState('clocks');
+  /** A script the user wrote in the studio. */
+  const [customScript, setCustomScript] = useState<StoryScript | null>(null);
+  const [customStory, setCustomStory] = useState<Story | null>(null);
+  /** The story recompiled against a narration track, when one exists. */
+  const [narratedStory, setNarratedStory] = useState<Story | null>(null);
+  const [narrCoverage, setNarrCoverage] = useState<{ lines: number; voicedMs: number; storyMs: number } | null>(null);
   const [postFx, setPostFx] = useState(true);
   const [phase, setPhase] = useState<Phase>('idle');
   const [progress, setProgress] = useState<{
@@ -70,7 +79,6 @@ export default function App() {
   const [playbackNote, setPlaybackNote] = useState('');
   const [notes, setNotes] = useState('');
 
-  const [narrText, setNarrText] = useState('The brass door was locked, so she knocked twice and waited.');
   const [narration, setNarration] = useState<NarrationResult | null>(null);
   const [narrBusy, setNarrBusy] = useState(false);
   const [narrError, setNarrError] = useState<string | null>(null);
@@ -84,6 +92,32 @@ export default function App() {
 
   const pushLog = useCallback((message: string) => {
     setLogs((prev) => [...prev.slice(-120), `${new Date().toLocaleTimeString()} ${message}`]);
+  }, []);
+
+  /**
+   * What actually renders: a narrative-aligned story if narration exists, else
+   * the script the user wrote, else the shelf entry.
+   */
+  const activeStory = useMemo(
+    () => narratedStory ?? (storyId === 'custom' ? customStory : null) ?? getStory(storyId),
+    [customStory, narratedStory, storyId],
+  );
+  const activeScript = useMemo(
+    () => (storyId === 'custom' ? customScript : getScript(storyId)),
+    [customScript, storyId],
+  );
+
+  const handleCompile = useCallback((story: Story | null, script: StoryScript | null) => {
+    setCustomStory(story);
+    setCustomScript(script);
+  }, []);
+
+  const handleSelectStory = useCallback((id: string) => {
+    setStoryId(id);
+    // A story choice invalidates narration, which belonged to the old story.
+    setNarration(null);
+    setNarratedStory(null);
+    setNarrCoverage(null);
   }, []);
 
   useEffect(() => {
@@ -106,10 +140,11 @@ export default function App() {
     (jobId: string, narr: NarrationResult | null): JobSpec | null => {
       if (!report?.bestVideoCodec) return null;
       const aac = report.audioCodecs.find((codec) => codec.codec === 'mp4a.40.2' && codec.supported);
-      // With narration the clip length follows the speech; otherwise the video and
-      // the audio would drift apart at the tail of the take.
-      const story = getStory(storyId);
-      const seconds = narr ? narr.durationMs / 1000 : Math.min(durationSec, story.durationMs / 1000);
+      // With narration the clip is exactly the story length, because the story
+      // was recompiled from the narration and the audio track was built to fit.
+      const seconds = narr
+        ? Math.min(narr.durationMs, activeStory.durationMs) / 1000
+        : Math.min(durationSec, activeStory.durationMs / 1000);
       const frames = Math.max(1, Math.round(seconds * 30));
       return {
         jobId,
@@ -133,12 +168,13 @@ export default function App() {
             }
           : null,
         storyId,
+        story: activeStory,
         visemes: narr
           ? narr.visemeFrames.map((frame) => ({ t: frame.timeMs, open: frame.open, wide: frame.wide }))
           : null,
       };
     },
-    [durationSec, postFx, report, storyId],
+    [activeStory, durationSec, postFx, report, storyId],
   );
 
   const startRun = useCallback(
@@ -320,25 +356,75 @@ export default function App() {
     }
   }, []);
 
+  /**
+   * Narrate the whole active script, one line at a time.
+   *
+   * The lines are synthesised individually and their measured durations are fed
+   * back into the compiler, so the picture is rebuilt to the voice. The result
+   * is a story, an audio track and a viseme track that agree by construction.
+   */
   const handleNarrate = useCallback(async () => {
+    const script = activeScript;
+    if (!script) {
+      setNarrError('This story has no script to narrate.');
+      return;
+    }
     setNarrBusy(true);
     setNarrError(null);
     setNarration(null);
-    setNarrStatus('starting…');
+    setNarratedStory(null);
+    setNarrCoverage(null);
+    setNarrStatus('starting\u2026');
     try {
-      const value = await synthesizeNarration({
-        text: narrText,
-        onProgress: setNarrStatus,
+      const narrated = await narrateScript(script, {
+        onProgress: (message, fraction) => setNarrStatus(`${message} \u00b7 ${Math.round(fraction * 100)}%`),
       });
-      setNarration(value);
-      setNarrStatus(`ready: ${value.visemeFrames.length} visemes`);
+
+      const ctx = audioCtxRef.current ?? new AudioContext();
+      audioCtxRef.current = ctx;
+      const { audio, visemes } = narrated.aligned;
+      const buffer = ctx.createBuffer(audio.channels.length, audio.channels[0].length, audio.sampleRate);
+      audio.channels.forEach((data, index) => buffer.copyToChannel(data as Float32Array<ArrayBuffer>, index));
+
+      setNarratedStory(narrated.story);
+      setNarrCoverage({
+        lines: narrated.aligned.lines,
+        voicedMs: narrated.aligned.voicedMs,
+        storyMs: narrated.story.durationMs,
+      });
+      setNarration({
+        audioBuffer: buffer,
+        visemes: [],
+        visemeFrames: visemes.map((viseme) => ({
+          timeMs: viseme.timeMs,
+          durationMs: 0,
+          viseme: '',
+          open: viseme.open,
+          wide: viseme.wide,
+        })),
+        words: narrated.lineResults.flatMap((result) => result.words),
+        durationMs: buffer.duration * 1000,
+        utterances: narrated.aligned.lines,
+        modelConnectMs: narrated.modelConnectMs,
+        synthMs: narrated.synthMs,
+        visemesValid: visemes.length > 0,
+      });
+      setNarrStatus(
+        `ready: ${narrated.aligned.lines} lines \u00b7 ${buffer.duration.toFixed(1)} s \u00b7 ${visemes.length} visemes`,
+      );
+      pushLog(
+        `narrated ${narrated.aligned.lines} lines in ${Math.round(narrated.totalMs / 1000)} s (model connect ${Math.round(narrated.modelConnectMs)} ms)`,
+      );
+      if (narrated.aligned.overflowLines > 0) {
+        pushLog(`${narrated.aligned.overflowLines} line(s) ran past their beat`);
+      }
     } catch (err) {
       setNarrError(err instanceof Error ? `${err.name}: ${err.message}` : String(err));
       setNarrStatus('failed');
     } finally {
       setNarrBusy(false);
     }
-  }, [narrText]);
+  }, [activeScript, pushLog]);
 
   const handlePlayNarration = useCallback(() => {
     if (!narration) return;
@@ -386,7 +472,7 @@ export default function App() {
         viewport: { width: window.innerWidth, height: window.innerHeight },
       },
       story: (() => {
-        const rendered = getStory(storyId);
+        const rendered = activeStory;
         const validation = validateStory(rendered);
         return {
           id: rendered.id,
@@ -469,6 +555,7 @@ export default function App() {
     rendererInfo,
     report,
     result,
+    activeStory,
   ]);
 
   const downloadReport = useCallback(() => {
@@ -565,7 +652,7 @@ export default function App() {
           : 'not checked'
       } - narration in export: ${narrInExport && narration ? 'YES' : 'no'}`,
     );
-    const renderedStory = getStory(storyId);
+    const renderedStory = activeStory;
     lines.push(
       `  1d. Story: ${renderedStory.title} · ${(renderedStory.durationMs / 1000).toFixed(1)}s · ${renderedStory.scenes.length} scenes · ${renderedStory.scenes.reduce((total, scene) => total + scene.shots.length, 0)} shots · ${renderedStory.captions.length} captions · sets: ${[...new Set(renderedStory.scenes.map((scene) => scene.setId))].join('/')}`,
     );
@@ -591,6 +678,7 @@ export default function App() {
     rendererInfo,
     report,
     result,
+    activeStory,
   ]);
 
   const shareSummary = useCallback(async () => {
@@ -625,10 +713,10 @@ export default function App() {
 
   return (
     <main>
-      <h1>BLOCKSTUDIO · M1 Device Proof</h1>
+      <h1>BLOCKSTUDIO</h1>
       <p className="sub">
-        Measures what this browser can actually do, then renders a real 720×1280 MP4 on the device. Nothing here is
-        simulated — if a number is missing, it failed.
+        Pick a story or write your own, then render it as a 720×1280 MP4 on this device — scenes, shots, cast, crowds
+        and captions generated from the script. Everything runs locally; nothing is uploaded.
       </p>
 
       {probeError && <div className="card">Capability probe failed: {probeError}</div>}
@@ -641,12 +729,20 @@ export default function App() {
 
       {report && <CapabilityPanel report={report} />}
 
+      <StoryStudio
+        storyId={storyId}
+        activeStory={activeStory}
+        onSelectStory={handleSelectStory}
+        onCompile={handleCompile}
+        disabled={phase === 'running'}
+      />
+
       <section className="card">
         <h2>
           Live preview
           <span className="badge">9:16 · 240×427</span>
         </h2>
-        <PreviewCanvas open={activeViseme?.open ?? 0} wide={activeViseme?.wide ?? 0}  storyId={storyId} />
+        <PreviewCanvas open={activeViseme?.open ?? 0} wide={activeViseme?.wide ?? 0} story={activeStory} />
         <p className="note">The same engine module used for export, running on the UI thread at reduced size.</p>
       </section>
 
@@ -658,23 +754,6 @@ export default function App() {
           </span>
         </h2>
 
-        <div className="field">
-          <span className="k">Story</span>
-          <span className="v">
-            <select
-              value={storyId}
-              onChange={(event) => setStoryId(event.target.value)}
-              disabled={phase === 'running'}
-              style={{ minWidth: 180 }}
-            >
-              {STORY_OPTIONS.map((option) => (
-                <option key={option.id} value={option.id}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </span>
-        </div>
         <div className="row">
           <span className="k">Clip length</span>
           <span className="v">
@@ -890,12 +969,23 @@ export default function App() {
           </span>
         </h2>
         <p className="sub">
-          HeadTTS with on-device inference. First run downloads the model (tens of MB) — it will be slow on mobile data.
+          Narration is synthesised on this device, one line at a time, then the story is rebuilt so every beat is
+          exactly as long as the line takes to speak. The model is a one-off download (about 86 MB) and is cached
+          afterwards.
         </p>
-        <textarea value={narrText} onChange={(event) => setNarrText(event.target.value)} disabled={narrBusy} />
+        <div className="field">
+          <span className="k">Lines</span>
+          <span className="v">{activeScript ? `${activeScript.lines.length} in “${activeScript.title}”` : 'no script'}</span>
+        </div>
+        {narrCoverage && (
+          <p className="note">
+            {(narrCoverage.storyMs / 1000).toFixed(1)} s story · {narrCoverage.lines} narrated lines ·{' '}
+            {(narrCoverage.voicedMs / 1000).toFixed(1)} s of speech
+          </p>
+        )}
         <div className="row" style={{ marginTop: 10 }}>
-          <button className="primary" onClick={() => void handleNarrate()} disabled={narrBusy}>
-            {narrBusy ? 'Synthesising…' : 'Synthesise'}
+          <button className="primary" onClick={() => void handleNarrate()} disabled={narrBusy || !activeScript}>
+            {narrBusy ? 'Narrating…' : 'Narrate this story'}
           </button>
           <button onClick={handlePlayNarration} disabled={!narration}>
             Play

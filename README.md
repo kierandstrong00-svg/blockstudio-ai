@@ -2,7 +2,23 @@
 
 A private, browser-based studio that turns a story idea into a polished, cinematic **vertical 9:16 3D animated video** — blocky characters, consistent cast, narration with lip-sync, subtitles, score — **rendered entirely on an Android phone, in the browser, at £0 operating cost.**
 
-**Status: architecture phase.** No application code yet, by design. This repository holds the architecture, the licence and platform audits, the six-repository evaluation, and the milestone plan. The next step is **M1 "Device Proof"** — a benchmark that answers, on the real device, whether a phone can render a 90-second video without crashing.
+**Status: working studio, deployed.** The app runs at
+<https://kierandstrong00-svg.github.io/blockstudio-ai/> — open it on the phone. It
+measures what the browser can do, then renders a real 720×1280 MP4 of a compiled
+story: cast, sets, crowds, camera cuts and burned-in captions, all generated from a
+written script.
+
+**How to use it.** Pick a story from the shelf, or write your own — one narration
+line per beat, with a place, an action, a mood and a cast. Press render. The engine
+builds the scenes, shots, blocking and captions from those lines and encodes the
+video on the device with WebCodecs.
+
+**What is not done.** Narration is wired end to end — per line, recompiling the
+story around the measured speech — but it has not yet been proven to produce audio
+on a phone; the in-app diagnostic exists to find where it stops. And nothing visual
+has been judged on a real screen: this environment has no GPU, so every claim about
+how it *looks* is unverified. See [16](docs/16-stage1-results.md) and
+[20](docs/20-studio-and-narration.md).
 
 ---
 
@@ -33,7 +49,7 @@ That rules out headless Chromium, native FFmpeg, Rhubarb lip-sync, Ollama and Ta
 | Music & SFX | Procedural via `OfflineAudioContext` — our own waveform, so Content ID claims are impossible |
 | Story | Procedural grammar (offline, default) + optional BYO-key LLM |
 | Storage | IndexedDB on the device |
-| Hosting | Cloudflare Pages (private repo, no card) — GitHub Pages needs a paid plan for private repos |
+| Hosting | GitHub Pages, public repository (free; Pages for a private repo needs a paid plan) |
 
 ---
 
@@ -69,10 +85,15 @@ Full inspection — licences read from the files, dependency lists read from `pa
 
 ## Documentation
 
-Current: **08**, **09**, **07**, **02**, ADR-0002/0003/0004/0006, and `third-party/policy.json`.
+Current: **20**, **19**, **18**, **17**, **16**, **14**, **08**, **09**, **07**, **02**, ADR-0002/0003/0004/0006.
 
 | Document | Status | What's in it |
 |---|---|---|
+| **[20 · Studio and narration](docs/20-studio-and-narration.md)** | **current** | The story editor, per-line narration that rebuilds the picture, and the 3.8× model download fix |
+| **[19 · Community upgrades](docs/19-community-upgrades.md)** | **current** | Licence-checked survey of the ecosystem, the four upgrades taken from it, and the caption aspect bug it exposed |
+| **[18 · Story engine](docs/18-story-engine.md)** | **current** | How `compileStory` turns narration lines into scenes, shots, cues and captions |
+| **[17 · Target format](docs/17-target-format-story-shorts.md)** | **current** | Measurements taken off the reference short: 196 wpm, ~2 s per beat, the five-part structure |
+| **[16 · Stage 1 results](docs/16-stage1-results.md)** | **current** | What has actually been tested, and what has not |
 | **[08 · Phone-First Architecture](docs/08-phone-first-architecture.md)** | **current** | Feasibility arithmetic, exact stack, pipeline, memory/interruption/thermal design, hosting, M1 gate |
 | **[09 · GitHub Project Evaluation](docs/09-github-project-evaluation.md)** | **current** | The six repositories, inspected and verified |
 | **[07 · Commercial-Use Assets](docs/07-commercial-use-assets.md)** | **current** | Publication-grade asset policy, fonts, Content ID, procedural audio |
@@ -97,11 +118,16 @@ Current: **08**, **09**, **07**, **02**, ADR-0002/0003/0004/0006, and `third-par
 
 ---
 
-## Decisions needed before M1
+## What is left
 
-1. **Which phone?** Model, Android version, RAM, and Chrome vs Samsung Internet.
-2. **Optional LLM?** Default is fully offline grammar; the alternative sends prompts to Google/Groq/OpenRouter using your own free key.
-3. **720p as the default export**, with 1080p on demand?
-4. **Cloudflare Pages + Access** (private URL), or simpler public hosting with a private repo?
+1. **The six-criteria device test on the S24 FE** — a successful build is not a
+   successful device test, and this one has not been run.
+2. **Narration** — run *Diagnose TTS* in the app. It checks the worker module and
+   its content type, the dictionary, the CDN, WebGPU, the voice host, both weight
+   files and a real synthesis, and reports the first stage that fails.
+3. **An honest look** — captions, brows, crowds and camera drift have never been
+   seen on a phone screen. If the faces look wrong, that is a design bug I cannot
+   see from here.
 
-Defaults until answered: **Chrome on your phone · offline grammar only · 720p default · Cloudflare Pages + Access.**
+Defaults until answered: **Chrome on your phone · offline narration only · 720p ·
+GitHub Pages.**

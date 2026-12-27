@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { createStageEngine, type StageFrameEngine } from '../engine/stageEngine';
 import { getStory } from '../stage/stories';
+import type { Story } from '../stage/types';
 
 /**
  * Live 9:16 preview at a deliberately small size.
@@ -15,6 +16,7 @@ export function PreviewCanvas({
   fps = 30,
   frames,
   storyId = 'clocks',
+  story: storyProp,
 }: {
   open: number;
   wide: number;
@@ -22,6 +24,8 @@ export function PreviewCanvas({
   /** Frames in the story; the preview loops the whole piece. */
   frames?: number;
   storyId?: string;
+  /** Render this story instead of the one on the shelf. */
+  story?: Story;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<StageFrameEngine | null>(null);
@@ -32,10 +36,11 @@ export function PreviewCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
 
+    const story = storyProp ?? getStory(storyId);
     let engine: StageFrameEngine;
     try {
       engine = createStageEngine({
-        story: getStory(storyId),
+        story,
         canvas,
         width: 240,
         height: 427,
@@ -58,7 +63,7 @@ export function PreviewCanvas({
       if (now - last < interval) return;
       last = now;
       const elapsed = (now - start) / 1000;
-      const total = frames ?? Math.round((getStory(storyId).durationMs / 1000) * fps);
+      const total = frames ?? Math.round((story.durationMs / 1000) * fps);
       const frame = Math.floor(elapsed * fps) % Math.max(total, 1);
       engine.setViseme(visemeRef.current.open, visemeRef.current.wide);
       engine.renderFrame(frame);
@@ -70,7 +75,7 @@ export function PreviewCanvas({
       engine.dispose();
       engineRef.current = null;
     };
-  }, [fps, frames, storyId]);
+  }, [fps, frames, storyId, storyProp]);
 
   return <canvas ref={canvasRef} className="preview" width={240} height={427} />;
 }

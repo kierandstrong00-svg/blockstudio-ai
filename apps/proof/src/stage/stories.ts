@@ -303,3 +303,8 @@ export const STORY_OPTIONS = [
 export function getStory(id: string): Story {
   return STORIES[id] ?? DEMO_STORY;
 }
+
+/** The authored script behind a story, for narration and for editing. */
+export function getScript(id: string): StoryScript | null {
+  return STORY_SCRIPTS.find((script) => script.id === id) ?? null;
+}
