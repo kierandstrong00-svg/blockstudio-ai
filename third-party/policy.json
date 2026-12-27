@@ -1,0 +1,475 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "version": 3,
+  "updated": "2026-12-27",
+  "description": "Machine-readable licence, zero-cost AND platform policy for BLOCKSTUDIO AI. Enforced by CI. Unknown licences fail closed; a dependency or service that requires a payment card to start is a build failure; a component that cannot run in an Android browser without a native binary is excluded by the phone-first constraint.",
+  "operatingBudget": {
+    "reviewed": "2026-12-27",
+    "rules": [
+      "No subscription, seat, credit or trial",
+      "No component that requires a payment card to start (free tier behind a card is a card requirement)",
+      "No metered overage that can exceed zero",
+      "No paid API in the product loop",
+      "No service used outside its published terms (a suspended account is a cost)"
+    ],
+    "adr": "docs/adr/0005-zero-cost-home-first-infrastructure.md",
+    "architecture": "docs/06-zero-cost-architecture.md"
+  },
+  "tiers": {
+    "A": {
+      "name": "allowed",
+      "spdx": [
+        "MIT",
+        "ISC",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "Apache-2.0",
+        "Zlib",
+        "CC0-1.0",
+        "Unlicense",
+        "0BSD",
+        "MPL-2.0",
+        "BSD-2-Clause-Patent",
+        "OFL-1.1"
+      ]
+    },
+    "B": {
+      "name": "conditional",
+      "spdx": [
+        "LGPL-2.1-only",
+        "LGPL-3.0-only",
+        "GPL-2.0-only",
+        "GPL-2.0-or-later",
+        "GPL-3.0-only",
+        "AGPL-3.0-only",
+        "CC-BY-4.0"
+      ],
+      "requires": "ADR with written justification + review at every major release"
+    },
+    "C": {
+      "name": "banned",
+      "spdx": [
+        "CC-BY-NC-4.0",
+        "CC-BY-NC-SA-4.0",
+        "CC-BY-SA-4.0",
+        "UNLICENSED",
+        "NOASSERTION",
+        "SEE LICENSE IN LICENSE.md"
+      ],
+      "note": "Also banned regardless of SPDX: any licence containing 'non-commercial', 'personal use only', 'research only', 'not for monetised video', a MAU or revenue cap, or no detectable licence file."
+    }
+  },
+  "commercialUse": {
+    "required": true,
+    "reason": "Videos are published publicly on YouTube and other platforms and may be monetised.",
+    "standard": "Every asset, font, voice and audio source must permit commercial use in a public video, permanently.",
+    "policyDoc": "docs/07-commercial-use-assets.md"
+  },
+  "fonts": {
+    "rule": "Every font in a style pack declares { family, licence, source, version }. The QA gate refuses to burn subtitles with an undeclared font.",
+    "allowed": [
+      "OFL-1.1",
+      "Apache-2.0",
+      "CC0-1.0"
+    ],
+    "source": "Google Fonts (OFL/Apache)",
+    "banned": [
+      "'free for personal use' fonts (dafont et al.)",
+      "OS-bundled fonts (Arial, Helvetica, SF Pro, Segoe UI)",
+      "any font without a licence entry"
+    ]
+  },
+  "audio": {
+    "order": [
+      "procedural",
+      "CC0-library",
+      "CC-BY-library"
+    ],
+    "procedural": {
+      "primary": true,
+      "reason": "A waveform generated at render time cannot match any Content ID reference, making claims structurally impossible.",
+      "packages": [
+        "packages/synth/score",
+        "packages/synth/sfx"
+      ]
+    },
+    "cc0Library": {
+      "allowed": true,
+      "requiresLicenceSnapshot": true
+    },
+    "ccByLibrary": {
+      "allowed": false,
+      "reason": "Attribution does not prevent a Content ID claim on a monetised video."
+    },
+    "banned": [
+      "CC-BY-NC",
+      "CC-BY-SA",
+      "subscription royalty-free libraries",
+      "'free for YouTube but not monetised'",
+      "sampling of any kind"
+    ]
+  },
+  "providers": {
+    "rule": "Exactly one render provider exists in v3: in-browser. The RenderProvider interface is retained for scheduler separability only — there is no compute to port to.",
+    "allowed": [
+      {
+        "id": "in-browser",
+        "costModel": "zero",
+        "cardRequired": false,
+        "status": "default",
+        "engine": "three.js WebGL2 in a Worker (OffscreenCanvas)",
+        "encode": "WebCodecs avc1 + mp4a.40.2",
+        "mux": "mp4-muxer (MIT)",
+        "durability": "checkpoint to IndexedDB every 30 frames, keyframe-aligned resume"
+      }
+    ],
+    "excluded": [
+      {
+        "id": "home-server",
+        "reason": "operator has no computer (supersedes ADR-0005)"
+      },
+      {
+        "id": "vps-or-paas",
+        "reason": "payment card required"
+      },
+      {
+        "id": "github-hosted-runners-for-content",
+        "reason": "outside the Actions terms for non-project work"
+      },
+      {
+        "id": "cloud-run",
+        "reason": "billing account with card required"
+      },
+      {
+        "id": "oracle-always-free",
+        "reason": "card required for identity verification"
+      },
+      {
+        "id": "colab-kaggle",
+        "reason": "terms require interactive/ML use"
+      }
+    ]
+  },
+  "runtime": {
+    "ffmpeg": {
+      "tier": "B",
+      "reason": "Separate-process invocation, no linking. Build includes --enable-gpl for libx264.",
+      "obligations": [
+        "NOTICE.md records exact FFmpeg version and build flags",
+        "NOTICE.md links to corresponding upstream source",
+        "If the container image is distributed, provide corresponding source"
+      ]
+    },
+    "chromium": {
+      "tier": "A",
+      "note": "Bundled by Playwright (Apache-2.0). Chromium is BSD-3-Clause plus third-party notices; Playwright ships the notice set."
+    },
+    "mp4Muxer": {
+      "tier": "A",
+      "licence": "MIT",
+      "note": "Chosen over mediabunny (MPL-2.0, libavcodec-based AAC extension)."
+    },
+    "ffmpegWasm": {
+      "tier": "A",
+      "licence": "MIT",
+      "status": "optional-escape-hatch",
+      "rule": "Never on the happy path. Lazy-loaded only for remux repair or Opus->AAC when no native AAC encoder exists. Requires COOP/COEP via a service-worker shim."
+    }
+  },
+  "models": {
+    "rule": "Review the artefact (weights), not the repository. Commercial use required. No MAU or revenue caps. No non-commercial clause. For TTS, verify each voice's dataset provenance, not just the model licence.",
+    "approved": [
+      {
+        "id": "kokoro-82m-onnx-headtts",
+        "licence": "Apache-2.0 (Kokoro-82M); timestamped derivative model card UNVERIFIED",
+        "commercial": "CHECK",
+        "outputClaims": false,
+        "note": "HeadTTS (MIT) uses onnx-community/met4citizen/Kokoro-82M-v1.0-ONNX-HeadTTS. huggingface.co is not reachable from the build sandbox, so the model card could not be read. MUST be verified before M2 ships. Provides PCM + phoneme timestamps + 15 Oculus visemes."
+      },
+      {
+        "id": "kokoro-82m",
+        "licence": "Apache-2.0",
+        "commercial": true,
+        "outputClaims": false,
+        "note": "Apache-2.0 makes no claim on generated audio. Each voice pack verified individually before shipping."
+      },
+      {
+        "id": "qwen2.5|qwen3-weights",
+        "licence": "Apache-2.0",
+        "commercial": true,
+        "note": "Repo carries no licence file; licence is on the HF model card. Use weights only."
+      },
+      {
+        "id": "whisper",
+        "licence": "MIT",
+        "commercial": true
+      },
+      {
+        "id": "piper-voices",
+        "licence": "per-voice",
+        "commercial": "CHECK EACH",
+        "note": "Default deny until each voice's dataset provenance is recorded."
+      }
+    ],
+    "rejected": [
+      {
+        "id": "xtts-v2",
+        "licence": "Coqui Public Model License",
+        "reason": "non-commercial"
+      },
+      {
+        "id": "musicgen|audiocraft",
+        "licence": "CC-BY-NC-4.0",
+        "reason": "non-commercial weights"
+      },
+      {
+        "id": "stable-audio-open",
+        "licence": "Stability Community",
+        "reason": "revenue cap"
+      },
+      {
+        "id": "fish-speech",
+        "licence": "CC-BY-NC-SA-4.0",
+        "reason": "non-commercial"
+      },
+      {
+        "id": "llama-3.x",
+        "licence": "Llama Community Licence",
+        "reason": "not OSI-approved; acceptable-use and MAU clauses"
+      },
+      {
+        "id": "wav2lip|sadtalker",
+        "licence": "research only",
+        "reason": "non-commercial; also the wrong technique for blocky characters"
+      }
+    ]
+  },
+  "assets": {
+    "rule": "Every shipped asset needs {id, version, hash, source, licence, attribution?, retrieved}. Missing licence = build failure. Commercial use is mandatory.",
+    "approved_sources": [
+      {
+        "name": "In-house Blender authoring",
+        "licence": "proprietary-own",
+        "attribution": false
+      },
+      {
+        "name": "In-house procedural synthesis",
+        "licence": "proprietary-own",
+        "attribution": false
+      },
+      {
+        "name": "Kenney",
+        "licence": "CC0-1.0",
+        "attribution": false
+      },
+      {
+        "name": "Quaternius",
+        "licence": "CC0-1.0",
+        "attribution": false
+      },
+      {
+        "name": "KayKit",
+        "licence": "CC0-1.0",
+        "attribution": false
+      },
+      {
+        "name": "Poly Haven",
+        "licence": "CC0-1.0",
+        "attribution": false
+      },
+      {
+        "name": "Freesound (CC0 filter only)",
+        "licence": "CC0-1.0",
+        "attribution": false,
+        "requiresLicenceSnapshot": true
+      },
+      {
+        "name": "Google Fonts",
+        "licence": "OFL-1.1",
+        "attribution": true
+      }
+    ],
+    "banned_sources": [
+      {
+        "name": "Roblox assets (any)",
+        "reason": "proprietary, platform-bound"
+      },
+      {
+        "name": "Mixamo",
+        "reason": "no asset redistribution"
+      },
+      {
+        "name": "Sketchfab (unless verified CC0)",
+        "reason": "inconsistent per-model licensing"
+      },
+      {
+        "name": "glTF-Sample-Assets",
+        "reason": "test fixtures only, per-asset licences"
+      },
+      {
+        "name": "Incompetech / CC-BY music",
+        "reason": "Content ID claim risk on monetised video"
+      },
+      {
+        "name": "Pixabay audio",
+        "reason": "licence permits use but Content ID exposure is undocumented"
+      }
+    ]
+  },
+  "rejected_dependencies": [
+    {
+      "repo": "remotion-dev/remotion",
+      "licence": "custom two-tier",
+      "reason": "Company Licence required above 3 employees; forbids repackaging."
+    },
+    {
+      "repo": "ultralytics/ultralytics",
+      "licence": "AGPL-3.0",
+      "reason": "network copyleft would require publishing our service source"
+    },
+    {
+      "repo": "readbeyond/aeneas",
+      "licence": "AGPL-3.0",
+      "reason": "same; replaced by faster-whisper + per-sentence chunking"
+    },
+    {
+      "repo": "OHF-Voice/piper1-gpl",
+      "licence": "GPL-3.0",
+      "reason": "container distribution obligation; sherpa-onnx (Apache-2.0) plays the same voices"
+    },
+    {
+      "repo": "stackgl/headless-gl",
+      "licence": "NONE",
+      "reason": "no detectable licence + unmaintained"
+    },
+    {
+      "repo": "coqui-ai/TTS",
+      "licence": "MPL-2.0 (weights: CPML, non-commercial)",
+      "reason": "weights are the value; unusable"
+    }
+  ],
+  "trademark": {
+    "product_name_must_not_contain": [
+      "Roblox"
+    ],
+    "prohibited": [
+      "Roblox meshes, textures, character likenesses or 'Bacon Hair'",
+      "Roblox logos in app UI, videos, thumbnails or store listings",
+      "any claim of affiliation or endorsement"
+    ],
+    "permitted": [
+      "blocky / low-poly / voxel-adjacent aesthetic",
+      "'Roblox-inspired' as internal style description, not public product naming"
+    ],
+    "adr": "docs/adr/0002-original-blocky-ip.md"
+  },
+  "platform": {
+    "primary": "Android phone browser only",
+    "supportedBrowsers": [
+      {
+        "id": "chrome-android",
+        "min": 120,
+        "notes": "WebCodecs VideoEncoder/AudioEncoder, WebGL2, OffscreenCanvas, Wake Lock"
+      },
+      {
+        "id": "samsung-internet",
+        "min": 21,
+        "notes": "Chromium; WebCodecs from Samsung Internet 17; 21+ is our floor"
+      }
+    ],
+    "unsupportedBrowsers": [
+      {
+        "id": "firefox-android",
+        "reason": "no WebCodecs VideoEncoder/AudioEncoder at all — must be detected and explained, never silently broken"
+      },
+      {
+        "id": "desktop-only-flows",
+        "reason": "the operator has no computer"
+      }
+    ],
+    "hardExclusions": [
+      "native binaries (ffmpeg, rhubarb, whisper.cpp, chromium/playwright) as dependencies",
+      "Node.js servers, local daemons, Termux, self-hosted runners",
+      "any on-device LLM (a phone cannot run one at usable quality)",
+      "paid or card-required compute, storage or APIs"
+    ],
+    "optionalCapabilities": [
+      "WebGPU (HeadTTS acceleration; falls back to WASM)",
+      "Web Locks",
+      "navigator.storage.persist()"
+    ]
+  },
+  "hosting": {
+    "choice": "Cloudflare Pages",
+    "reason": "GitHub Pages requires a paid plan to serve a private repository; Cloudflare Pages supports private repos on the free tier without a card.",
+    "freeTier": {
+      "sites": "unlimited",
+      "bandwidth": "unlimited",
+      "buildsPerMonth": 500,
+      "https": true,
+      "cardRequiredForPages": false
+    },
+    "privacy": [
+      {
+        "layer": 1,
+        "mechanism": "Cloudflare Access (Zero Trust Free, up to 50 users, email one-time PIN)",
+        "caveat": "Cloudflare may present a payment-method prompt when enabling Zero Trust even on the free plan — noted from two independent reports; fall back to layer 2 if it does."
+      },
+      {
+        "layer": 2,
+        "mechanism": "No backend and no server-side data: all projects, characters and videos live only in the phone's IndexedDB. A leaked URL exposes the software, not the work."
+      }
+    ],
+    "deployment": "commit -> GitHub Actions (tests) + Cloudflare Pages build -> <name>.pages.dev -> Add to Home Screen",
+    "rejectedAlternatives": [
+      {
+        "id": "github-pages-private-repo",
+        "reason": "requires GitHub Pro (paid)"
+      },
+      {
+        "id": "vercel-hobby",
+        "reason": "personal/non-commercial use clause conflicts with monetised output"
+      },
+      {
+        "id": "netlify-free",
+        "reason": "password protection is a paid feature"
+      }
+    ]
+  },
+  "rejectedRepositories": [
+    {
+      "repo": "faridktx/MotionForge",
+      "licence": "NONE (no licence file)",
+      "reason": "Absence of a licence means all rights reserved. Cannot copy or adapt any part. Also abandoned (Feb 2026) with 0 stars."
+    },
+    {
+      "repo": "buicongnguyen/human-studio-community",
+      "licence": "MPL-2.0 code; assets mixed (MakeHuman CC0 + GNM Apache-2.0 + CC-BY garments + CC-BY 3.0 motion); music explicitly unlicensed",
+      "reason": "EXPORT_LICENSE.md grants no additional commercial/redistribution rights to Studio assets; an export can carry four overlapping attribution regimes. Plus wrong aesthetic (realistic 112-joint humans) and six days old."
+    },
+    {
+      "repo": "ekza-space/ekza-studio",
+      "licence": "MIT + Apache-2.0 subdir + non-free fixtures + reserved trademark",
+      "reason": "Reference only: VRM/realistic-first, desktop-shaped authoring studio, 2 months old."
+    }
+  ],
+  "adoptedRepositories": [
+    {
+      "repo": "met4citizen/HeadTTS",
+      "licence": "MIT",
+      "role": "TTS + phoneme timestamps + Oculus visemes in a Web Worker",
+      "verified": "2026-12-27"
+    },
+    {
+      "repo": "walterlow/freecut",
+      "licence": "MIT",
+      "role": "reference implementation (does not enter our dependency tree)"
+    },
+    {
+      "repo": "ffmpegwasm/ffmpeg.wasm",
+      "licence": "MIT",
+      "role": "optional escape hatch only"
+    }
+  ],
+  "adr": "docs/adr/0006-phone-first-browser-rendering.md"
+}
