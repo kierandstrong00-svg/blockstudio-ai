@@ -1,0 +1,115 @@
+name: Make Short
+
+# Renders a shorts-studio Short on GitHub's runners: story (premise pack or
+# --script-json) -> edge-tts narration -> karaoke-captioned vertical mp4.
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Render preset"
+        type: choice
+        options:
+          - default
+          - cinematic
+          - fast
+        default: default
+      rule:
+        description: "Premise pack (fake-real | watched | speed-clock) or a free-text world-rule sentence"
+        type: string
+        default: "fake-real"
+      style:
+        description: "Narration person"
+        type: choice
+        options:
+          - first
+          - third
+        default: first
+      length:
+        description: "Runtime band (short ~75s, standard ~105s, long ~140s)"
+        type: choice
+        options:
+          - short
+          - standard
+          - long
+        default: standard
+      seed:
+        description: "Deterministic story/scene seed"
+        type: string
+        default: "42"
+      voice:
+        description: "edge-tts voice (blank = style default)"
+        type: string
+        default: ""
+      title:
+        description: "Title card / output filename"
+        type: string
+        default: "My Short"
+      script_json:
+        description: "Optional path (in this repo) to a script JSON file; overrides --rule"
+        type: string
+        default: ""
+      cool:
+        description: "Low-heat render (no 4K scale upscale, single-pass burn, -threads 2)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg + fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          ffmpeg -version | head -1
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy pillow edge-tts
+
+      - name: Render short
+        env:
+          # Inputs go through env, never interpolated into the shell script,
+          # so titles/rules with quotes cannot break (or inject into) the run.
+          PRESET: ${{ inputs.preset }}
+          RULE: ${{ inputs.rule }}
+          STYLE: ${{ inputs.style }}
+          LENGTH: ${{ inputs.length }}
+          SEED: ${{ inputs.seed }}
+          VOICE: ${{ inputs.voice }}
+          TITLE: ${{ inputs.title }}
+          SCRIPT_JSON: ${{ inputs.script_json }}
+          COOL: ${{ inputs.cool }}
+        run: |
+          if ! [[ "$SEED" =~ ^-?[0-9]+$ ]]; then
+            echo "seed must be an integer, got: $SEED" >&2
+            exit 1
+          fi
+          ARGS=(--preset "$PRESET" --rule "$RULE" --style "$STYLE"
+                --length "$LENGTH" --seed "$SEED" --title "$TITLE")
+          if [ -n "$VOICE" ]; then ARGS+=(--voice "$VOICE"); fi
+          if [ -n "$SCRIPT_JSON" ]; then ARGS+=(--script-json "$SCRIPT_JSON"); fi
+          if [ "$COOL" = "true" ]; then ARGS+=(--cool); fi
+          python cli_render.py "${ARGS[@]}"
+          ls -lh output/
+
+      - name: Upload rendered short
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-video
+          path: output/*.mp4
+          if-no-files-found: error
