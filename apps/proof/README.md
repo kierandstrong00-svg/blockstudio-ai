@@ -38,34 +38,59 @@ Other scripts:
 | `npm run typecheck` | `tsc --noEmit`, strict |
 | `npm run verify:mux` | muxes synthetic chunks and parses the MP4 box tree (runs in Node) |
 
-## Deploying it (Cloudflare Pages, free, no card)
+## Deploying it (Cloudflare, free, no card)
 
-This is the persistent host for the M1 test build. The sandbox preview URL is
-session-scoped and dies whenever the sandbox recycles, so it is not a valid
-place to run a gate test.
+The sandbox preview URL is session-scoped and dies when the sandbox recycles, so
+it is not a valid place to run a gate test. Cloudflare's free plan needs no
+payment details, has no bandwidth charge, and builds from a **private**
+repository (GitHub Pages on a free account cannot).
 
-Cloudflare Pages on the free plan needs no payment details, has no bandwidth
-charge, allows 500 builds/month, and — unlike GitHub Pages on a free account —
-**builds from a private repository**. The site itself is public unless a
-Cloudflare Access policy is put in front of it.
-
-Project settings:
+### Settings that work as-is
 
 | setting | value |
 | --- | --- |
-| Production branch | the working branch (not `main`) |
-| Build command | `cd apps/proof && npm ci && npm run build` |
-| Build output directory | `apps/proof/dist` |
-| Root directory | *(leave blank)* |
-| Environment variable | `NODE_VERSION=22` |
+| Production branch | `arena/fe274760-blockstudio-ai` |
+| Root directory | *(blank)* — or `apps/proof`; both work |
+| Build command | `npm run build` |
+| Build output directory | `dist` |
+| Deploy command (Workers flow) | `npx wrangler deploy` |
+| Non-production deploy command | `npx wrangler versions upload` |
 
-The build was verified from a clean clone of the repository with those exact
-commands, which is what Cloudflare runs: `npm ci` installs 132 packages and
-`npm run build` emits 17 files totalling 4.6 MB. The largest file is the 2.8 MB
-pronunciation dictionary, well inside the 25 MiB per-file cap.
+`npm run build` at the repo root invokes `scripts/ci-build.mjs`, which installs
+and builds `apps/proof` and mirrors the output to a repo-root `dist/`. That is
+why the same output directory `dist` is correct whether Root directory is blank
+or set to `apps/proof`.
+
+Both configurations are verified against a clean clone:
+
+| Root directory | Build command | Output produced |
+| --- | --- | --- |
+| *(blank)* | `npm run build` | `dist/` at repo root + `apps/proof/dist` |
+| `apps/proof` | `npm run build` | `apps/proof/dist` (= `dist` relative) |
+
+### Why the first attempt failed
+
+`cd apps/proof` can only fail when either:
+
+1. **The wrong branch was built.** `main` contains a single `README.md`; the app
+   lives on `arena/fe274760-blockstudio-ai`. A fresh project defaults its
+   production branch to the repository default (`main`).
+2. **Root directory was set to `apps/proof`**, so the command already starts
+   inside the app and the path resolved to `apps/proof/apps/proof`.
+
+`scripts/ci-build.mjs` removes both failure modes: it resolves paths from its
+own location rather than the working directory, and it prints an explicit
+"wrong branch" message instead of a bare `cd` error.
+
+### Workers-with-static-assets flow
+
+`wrangler.toml` at the repo root declares `assets.directory = "./dist"`, which
+matches the mirrored output, and names the Worker `blockstudio-m1`. If the
+Cloudflare project was created under a different name, the two must be made to
+match before the deploy command will succeed.
 
 `public/headtts/` is generated during the build by `scripts/sync-headtts.mjs`,
-not committed, so the CI checkout has nothing stale to serve.
+not committed, so a CI checkout has nothing stale to serve.
 
 ## The six M1 criteria and how to produce each
 
