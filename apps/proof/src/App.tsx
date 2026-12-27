@@ -998,8 +998,10 @@ export default function App() {
       </section>
 
       <p className="note" style={{ paddingBottom: 20 }}>
-        This proves rendering, encoding, muxing, resume and viseme timing on your device. It does not yet include the
-        story compiler, the character system or the full UI — those follow only if these numbers hold up.
+        This proves rendering, encoding, muxing, resume and viseme timing on your device. It now also carries the story
+        compiler: pick a story above and the whole video — scenes, shots, cameras, cast, crowds and burned-in captions —
+        is generated from the script rather than hand-placed. Narration is still unfinished, so treat the captions as the
+        soundtrack until voice works on your phone.
       </p>
     </main>
   );
