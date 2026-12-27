@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib
 import json
 import math
 import os
@@ -42,40 +43,95 @@ from pathlib import Path
 # ffmpeg / ffprobe resolution
 # --------------------------------------------------------------------------
 
+_RUNNABLE_CACHE: dict[str, bool] = {}
+
+
+def _is_runnable(candidate: str) -> bool:
+    """True if `candidate` actually executes `-version` (cached).
+
+    The executable bit alone is not enough: a Windows PE binary committed
+    with +x passes os.access(X_OK) on Linux and then fails with exec-format
+    errors. Validate by running it, and cache the result.
+    """
+    if candidate in _RUNNABLE_CACHE:
+        return _RUNNABLE_CACHE[candidate]
+    try:
+        result = subprocess.run([candidate, "-version"], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=10, check=False)
+        ok = result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _RUNNABLE_CACHE[candidate] = ok
+    return ok
+
+
 def _find_ffmpeg() -> str:
-    """Bundled bin/ffmpeg first (only when executable), else system ffmpeg.
+    """Bundled bin/ffmpeg first (validated), else system ffmpeg.
 
     The bundled binary is often committed from Windows and loses its
-    executable bit on Linux, so never trust it unless os.access says it runs.
+    executable bit (or its format) on Linux, so never trust it unless it
+    provably runs.
     """
     override = os.environ.get("FFMPEG_BIN") or os.environ.get("FFMPEG_PATH")
     if override:
         return override
     bundled = Path(__file__).resolve().parent / "bin" / "ffmpeg"
-    if bundled.is_file() and os.access(bundled, os.X_OK):
+    if bundled.is_file() and os.access(bundled, os.X_OK) and _is_runnable(str(bundled)):
         return str(bundled)
     return shutil.which("ffmpeg") or "ffmpeg"
 
 
-def _find_ffprobe() -> str:
-    override = os.environ.get("FFPROBE_BIN")
+def _find_ffprobe(ffmpeg_path: str = "") -> str:
+    """ffprobe resolution: env override, then the sibling of the resolved
+    ffmpeg (they ship as a pair), then bundled bin/ffprobe, then PATH."""
+    override = os.environ.get("FFPROBE_BIN") or os.environ.get("FFPROBE_PATH")
     if override:
         return override
+    if ffmpeg_path:
+        parent = Path(ffmpeg_path).parent
+        if str(parent) not in ("", "."):
+            sibling = parent / "ffprobe"
+            if sibling.is_file() and _is_runnable(str(sibling)):
+                return str(sibling)
     bundled = Path(__file__).resolve().parent / "bin" / "ffprobe"
-    if bundled.is_file() and os.access(bundled, os.X_OK):
+    if bundled.is_file() and os.access(bundled, os.X_OK) and _is_runnable(str(bundled)):
         return str(bundled)
     return shutil.which("ffprobe") or "ffprobe"
 
 
 FFMPEG = _find_ffmpeg()
-FFPROBE = _find_ffprobe()
+FFPROBE = _find_ffprobe(FFMPEG)
 
 
 def ffmpeg_usable() -> bool:
     p = Path(FFMPEG)
     if p.is_file():
-        return os.access(p, os.X_OK)
+        return _is_runnable(str(p))
     return shutil.which(FFMPEG) is not None
+
+
+def _preflight(config: "RenderConfig") -> None:
+    """Fail fast on missing Pillow/edge-tts/ffmpeg BEFORE any TTS calls."""
+    try:
+        for mod in ("PIL.Image", "PIL.ImageDraw", "PIL.ImageFont"):
+            importlib.import_module(mod)
+    except ImportError as exc:
+        raise RuntimeError(
+            "Pillow is required for rendering (pip install -r requirements.txt)."
+        ) from exc
+    if not config.allow_silent_audio:
+        try:
+            importlib.import_module("edge_tts")
+        except ImportError as exc:
+            raise RuntimeError(
+                "edge-tts is required for narration (pip install -r requirements.txt), "
+                "or pass --allow-silent-audio for a visuals-only smoke render."
+            ) from exc
+    if not ffmpeg_usable():
+        raise RuntimeError(
+            f"ffmpeg not found (resolved: {FFMPEG}). Install it with "
+            "'sudo apt-get install -y ffmpeg' or place an executable at bin/ffmpeg."
+        )
 
 
 def _run(cmd: list[str], what: str) -> subprocess.CompletedProcess:
@@ -105,11 +161,9 @@ PRESETS = {
 COOL_MAX_WIDTH, COOL_MAX_HEIGHT = 720, 1280
 
 # Lengths target the reference runtime band (78-163s), not 30s toy shorts.
-# words/(150wpm) + beat pauses lands standard at ~95-110s, long under the
-# 180s Shorts ceiling.
-# Word bands are calibrated to the premise templates and the reference
-# runtimes (78s / 163s / 78s): short ~85-100s, standard ~110-130s,
-# long ~145-168s at a conservative 150wpm (edge-tts usually speaks faster).
+# Word bands are calibrated to the premise templates; at a conservative
+# 150wpm estimate built-in packs run short ~90-102s, standard ~121-134s,
+# long ~155-167s (actual runtime varies with voice/rate; lint guards 172s).
 LENGTHS = {
     "short":    {"lines": 17, "words": (180, 255), "escalation": 4,  "climax": 2},
     "standard": {"lines": 23, "words": (250, 330), "escalation": 8,  "climax": 4},
@@ -141,6 +195,14 @@ def estimate_seconds(text: str) -> float:
 # --------------------------------------------------------------------------
 # Script model
 # --------------------------------------------------------------------------
+
+@dataclass
+class WordTiming:
+    """One edge-tts WordBoundary event, in seconds (audio-relative)."""
+    text: str
+    start: float
+    duration: float
+
 
 @dataclass
 class Line:
@@ -540,24 +602,39 @@ def load_script_json(source: str) -> tuple[list[Line], str | None]:
                 raw = data[key]
                 if isinstance(raw, str):
                     return _lines_from_text(raw), title
+                if not isinstance(raw, list):
+                    raise ValueError(f"script-json '{key}' must be a list of lines or a string")
                 items = raw
                 break
     else:
         raise ValueError("--script-json must be a JSON list or object")
 
     lines: list[Line] = []
-    for item in items:
+    for idx, item in enumerate(items):
         if isinstance(item, str):
-            lines.append(Line(item, beat="escalation"))
+            if not item.strip():
+                raise ValueError(f"script-json line {idx + 1} is empty")
+            lines.append(Line(item.strip(), beat="escalation"))
         elif isinstance(item, dict):
             body = item.get("text") or item.get("line") or item.get("script") or ""
-            if body:
-                lines.append(Line(
-                    str(body),
-                    beat=str(item.get("beat") or "escalation"),
-                    scene=item.get("scene") or item.get("image"),
-                    speaker=item.get("speaker"),
-                ))
+            if not isinstance(body, str) or not body.strip():
+                raise ValueError(f"script-json line {idx + 1} has no usable text")
+            scene = item.get("scene") or item.get("image")
+            speaker = item.get("speaker")
+            if scene is not None and not isinstance(scene, str):
+                raise ValueError(f"script-json line {idx + 1} scene must be a string path")
+            if speaker is not None and not isinstance(speaker, str):
+                raise ValueError(f"script-json line {idx + 1} speaker must be a string")
+            lines.append(Line(
+                body.strip(),
+                beat=str(item.get("beat") or "escalation"),
+                scene=scene,
+                speaker=speaker,
+            ))
+        else:
+            raise ValueError(
+                f"script-json line {idx + 1} must be a string or object, got {type(item).__name__}"
+            )
     if not lines:
         raise ValueError("--script-json produced no lines")
     return lines, title
@@ -610,6 +687,11 @@ def lint_script(lines: list[Line], config: RenderConfig) -> list[str]:
     for needed in ("hook", "midpoint", "climax", "payoff"):
         if needed not in beats:
             warnings.append(f"missing '{needed}' beat; the reference structure needs hook -> proof -> midpoint -> climax -> payoff")
+    sequence = ["hook", "midpoint", "climax", "payoff"]
+    if all(b in beats for b in sequence):
+        positions = [beats.index(b) for b in sequence]
+        if positions != sorted(positions):
+            warnings.append("beats are out of order; expected hook -> midpoint -> climax -> payoff")
     # Callback: the payoff should echo a content word from the opening (prop/rule).
     def content_words(s: str) -> set[str]:
         words = set()
@@ -657,7 +739,8 @@ def build_plan(config: RenderConfig, lines: list[Line], title: str, warnings: li
         "single_pass": True,
         "scale_upscale": False,
         "caption": "karaoke (word-by-word highlight) burned into Pillow frames during the single encode pass",
-        "audio": "per-line edge-tts -> wav + beat pauses -> loudnorm -14 LUFS" + (" + music ducking" if config.music else ""),
+        "audio": "per-line edge-tts (WordBoundary timed) -> wav + beat pauses -> loudnorm target -14 LUFS (single-pass)"
+                 + (" + music mixed under narration" if config.music and Path(config.music).is_file() else ""),
         "ffmpeg": FFMPEG,
         "ffprobe": FFPROBE,
         "style": config.style,
@@ -696,6 +779,20 @@ def karaoke_word_index(words: list[str], progress: float) -> int:
     return len(words) - 1
 
 
+def timed_word_index(timings: list[WordTiming], at_seconds: float) -> int:
+    """Word index spoken at `at_seconds`, from real WordBoundary timings.
+
+    Returns len(timings) once speech is finished (all words spoken, no
+    highlight) -- callers clamp for display.
+    """
+    if not timings:
+        return 0
+    for i, t in enumerate(timings):
+        if at_seconds < t.start + t.duration:
+            return i
+    return len(timings)
+
+
 def wrap_words(draw, words: list[str], font, max_width: float) -> list[list[str]]:
     lines: list[list[str]] = [[]]
     for word in words:
@@ -707,9 +804,14 @@ def wrap_words(draw, words: list[str], font, max_width: float) -> list[list[str]
     return [l for l in lines if l]
 
 
+_BUNDLED_FONT = Path(__file__).resolve().parent / "assets" / "DejaVuSans-Bold.ttf"
 _FONT_CANDIDATES = [
+    str(_BUNDLED_FONT),
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/Library/Fonts/Arial Bold.ttf",
+    r"C:\Windows\Fonts\arialbd.ttf",
     "DejaVuSans-Bold.ttf",
 ]
 
@@ -722,7 +824,10 @@ def load_font(size: int):
             return ImageFont.truetype(candidate, size)
         except Exception:
             continue
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:  # older Pillow without a size parameter
+        return ImageFont.load_default()
 
 
 def draw_karaoke_caption(draw, words: list[str], current: int, center_x: float, bottom_y: float,
@@ -1024,7 +1129,10 @@ def frame_for(base, config: RenderConfig, line: Line, local_progress: float):
 
 
 def draw_frame_overlays(img, config: RenderConfig, line: Line, local_progress: float,
-                        global_elapsed: float, global_total: float, title: str):
+                        global_elapsed: float, global_total: float, title: str,
+                        timings: list[WordTiming] | None = None,
+                        speech_seconds: float | None = None,
+                        current_override: int | None = None):
     from PIL import ImageDraw
 
     draw = ImageDraw.Draw(img, "RGBA")
@@ -1045,7 +1153,13 @@ def draw_frame_overlays(img, config: RenderConfig, line: Line, local_progress: f
                   stroke_width=max(2, int(w * 0.008)), stroke_fill=(10, 10, 14))
     # karaoke caption, lower third
     words = line.text.split()
-    current = karaoke_word_index(words, local_progress)
+    if current_override is not None:
+        current = current_override
+    elif timings:
+        span = speech_seconds if speech_seconds else (timings[-1].start + timings[-1].duration)
+        current = min(timed_word_index(timings, local_progress * span), len(words))
+    else:  # silent fallback only: character-weighted estimate
+        current = karaoke_word_index(words, local_progress)
     emphasis = 1.12 if line.beat in ("hook", "climax", "payoff") else 1.0
     font = load_font(max(26, int(w * 0.064 * emphasis)))
     # local rounded backdrop behind the caption block (no full-width strip)
@@ -1069,6 +1183,20 @@ def draw_frame_overlays(img, config: RenderConfig, line: Line, local_progress: f
 # Audio: TTS per line -> wav segments (+ beat pauses) -> mix_construction
 # --------------------------------------------------------------------------
 
+def _duration_from_ffmpeg_stderr(path: Path) -> float | None:
+    """Fallback duration parse from `ffmpeg -i` stderr (when ffprobe is absent)."""
+    try:
+        result = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)],
+                                capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", result.stderr or "")
+    if not m:
+        return None
+    hours, minutes, seconds = int(m.group(1)), int(m.group(2)), float(m.group(3))
+    return hours * 3600 + minutes * 60 + seconds
+
+
 def probe_duration(path: Path) -> float | None:
     try:
         out = subprocess.run(
@@ -1078,13 +1206,34 @@ def probe_duration(path: Path) -> float | None:
         )
         return float(json.loads(out.stdout)["format"]["duration"])
     except Exception:
-        return None
+        return _duration_from_ffmpeg_stderr(path)
 
 
-def synthesize_line(text: str, config: RenderConfig, out_mp3: Path) -> None:
+def synthesize_line(text: str, config: RenderConfig, out_mp3: Path) -> list[WordTiming]:
+    """Synthesize one line via edge-tts, returning real WordBoundary timings.
+
+    Uses Communicate.stream() (not .save()) so karaoke can highlight the word
+    actually being spoken. Offsets/durations arrive in 100ns ticks.
+    """
     import edge_tts
 
-    asyncio.run(edge_tts.Communicate(text, config.voice, rate=config.rate).save(str(out_mp3)))
+    async def _collect() -> list[WordTiming]:
+        timings: list[WordTiming] = []
+        chunks: list[bytes] = []
+        async for chunk in edge_tts.Communicate(text, config.voice, rate=config.rate).stream():
+            ctype = chunk.get("type")
+            if ctype == "audio":
+                chunks.append(chunk["data"])
+            elif ctype == "WordBoundary":
+                timings.append(WordTiming(
+                    text=str(chunk.get("text", "")),
+                    start=float(chunk.get("offset", 0)) / 10_000_000,
+                    duration=float(chunk.get("duration", 0)) / 10_000_000,
+                ))
+        out_mp3.write_bytes(b"".join(chunks))
+        return timings
+
+    return asyncio.run(_collect())
 
 
 def _ffmpeg_convert(src: Path, dst: Path, config: RenderConfig, extra: list[str] | None = None) -> None:
@@ -1105,7 +1254,8 @@ def mix_audio(segment_wavs: list[Path], output_wav: Path, config: RenderConfig,
     """Concat narration segments, then (optionally) duck music under it, loudnorm to -14 LUFS."""
     work = output_wav.parent
     list_path = work / "concat.txt"
-    list_path.write_text("".join(f"file '{p.resolve()}'\n" for p in segment_wavs), encoding="utf-8")
+    # Segments live in `work`; relative names avoid quoting/abs-path breakage.
+    list_path.write_text("".join(f"file '{p.name}'\n" for p in segment_wavs), encoding="utf-8")
     voice_wav = work / "voice.wav"
     _run([FFMPEG, "-y", "-f", "concat", "-safe", "0", "-i", str(list_path),
           "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le"] + thread_args(config.cool) + [str(voice_wav)],
@@ -1116,15 +1266,18 @@ def mix_audio(segment_wavs: list[Path], output_wav: Path, config: RenderConfig,
     if config.music and Path(config.music).is_file():
         # Voice is the FIRST amix input and duration=first, with the music
         # looped infinitely underneath: the mix ends when the narration ends.
-        filt = (f"[1:a]volume=1.0[v];[0:a]volume=0.16[m];"
-                f"[v][m]amix=inputs=2:duration=first:dropout_transition=2,"
-                f"{loudnorm},afade=t=out:st={fade_start:.3f}:d=3[a]")
+        # Fades live on the MUSIC stem only; the voice goes to loudnorm unfaded
+        # so the final payoff line is never attenuated. weights do the ducking.
+        filt = (f"[1:a]volume=1.0[v];"
+                f"[0:a]afade=t=in:st=0:d=1,afade=t=out:st={fade_start:.3f}:d=3[m];"
+                f"[v][m]amix=inputs=2:duration=first:dropout_transition=2:normalize=0:weights=1 0.16,"
+                f"{loudnorm}[a]")
         cmd = [FFMPEG, "-y", "-stream_loop", "-1", "-i", str(config.music), "-i", str(voice_wav),
                "-filter_complex", filt, "-map", "[a]", "-t", f"{total_seconds:.3f}",
                "-ar", "44100", "-ac", "1",
                "-c:a", "pcm_s16le"] + thread_args(config.cool) + [str(output_wav)]
     else:
-        filt = f"{loudnorm},afade=t=out:st={fade_start:.3f}:d=3"
+        filt = loudnorm  # no narration fade: the payoff line must land at full level
         cmd = [FFMPEG, "-y", "-i", str(voice_wav), "-af", filt, "-ar", "44100", "-ac", "1",
                "-c:a", "pcm_s16le"] + thread_args(config.cool) + [str(output_wav)]
     _run(cmd, "audio mix")
@@ -1168,11 +1321,7 @@ def render_short(config: RenderConfig):
     if config.dry_run:
         return plan
 
-    if not ffmpeg_usable():
-        raise RuntimeError(
-            f"ffmpeg not found (resolved: {FFMPEG}). Install it with "
-            "'sudo apt-get install -y ffmpeg' or place an executable at bin/ffmpeg."
-        )
+    _preflight(config)
 
     output = config.output_path()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1184,13 +1333,15 @@ def render_short(config: RenderConfig):
         work = Path(tmp)
         segment_wavs: list[Path] = []
         line_durations: list[float] = []
+        line_timings: list[list[WordTiming]] = []
         silence_cache: dict[float, Path] = {}
 
         for i, line in enumerate(lines):
             mp3 = work / f"line{i:03d}.mp3"
             wav = work / f"line{i:03d}.wav"
+            timings: list[WordTiming] = []
             try:
-                synthesize_line(line.text, config, mp3)
+                timings = synthesize_line(line.text, config, mp3)
                 _ffmpeg_convert(mp3, wav, config)
                 duration = probe_duration(wav) or estimate_seconds(line.text)
             except Exception as exc:
@@ -1200,10 +1351,12 @@ def render_short(config: RenderConfig):
                         "Check network/voice, or pass --allow-silent-audio for a visuals-only smoke render."
                     ) from exc
                 print(f"warning: silent-audio fallback for line {i + 1}: {exc}", file=sys.stderr)
+                timings = []
                 duration = estimate_seconds(line.text)
                 _silence_wav(wav, duration, config)
             segment_wavs.append(wav)
             line_durations.append(duration)
+            line_timings.append(timings)
             if i < len(lines) - 1:  # beat pause rides inside this line's frame window
                 pause = BEAT_PAUSE.get(line.beat, DEFAULT_PAUSE)
                 if pause > 0:
@@ -1216,6 +1369,12 @@ def render_short(config: RenderConfig):
                   for i, l in enumerate(lines)]
         total_seconds = sum(line_durations) + sum(pauses)
         mixed = mix_audio(segment_wavs, work / "mixed.wav", config, total_seconds)
+        mixed_duration = probe_duration(mixed)
+        if mixed_duration is not None and abs(mixed_duration - total_seconds) > max(1.0, 0.02 * total_seconds):
+            raise RuntimeError(
+                f"audio/video duration mismatch: mixed audio is {mixed_duration:.2f}s but the "
+                f"frame plan is {total_seconds:.2f}s (ffprobe/ffmpeg duration check failed)"
+            )
 
         cmd = build_encode_command(config, mixed, output)
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -1224,18 +1383,35 @@ def render_short(config: RenderConfig):
         try:
             elapsed = 0.0
             for i, line in enumerate(lines):
-                frame_seconds = line_durations[i] + pauses[i]
+                speech_seconds = line_durations[i]
+                pause_seconds = pauses[i]
                 global_progress = elapsed / max(1.0, total_seconds)
                 image_path = scene_image_for(line, i, config, script_dir)
                 base = render_scene_base(line, config, i, global_progress, image_path)
-                n_frames = max(1, round(frame_seconds * fps))
-                for f in range(n_frames):
-                    local = f / max(1, n_frames - 1)
+                timings = line_timings[i] if i < len(line_timings) else []
+                # Speech frames: karaoke progress spans speech only, so every
+                # word finishes highlighting before the pause begins.
+                speech_frames = max(1, round(speech_seconds * fps))
+                for f in range(speech_frames):
+                    local = f / max(1, speech_frames - 1) if speech_frames > 1 else 0.0
+                    frame_elapsed = elapsed + f / fps
                     frame = frame_for(base, config, line, local)
-                    frame = draw_frame_overlays(frame, config, line, local, elapsed,
-                                                total_seconds, title)
+                    frame = draw_frame_overlays(frame, config, line, local, frame_elapsed,
+                                                total_seconds, title,
+                                                timings=timings, speech_seconds=speech_seconds)
                     proc.stdin.write(frame.tobytes())
-                elapsed += frame_seconds
+                # Pause frames: hold the finished caption (no highlight) while
+                # the beat breathes, still advancing title/progress timers.
+                pause_frames = max(0, round(pause_seconds * fps))
+                for f in range(pause_frames):
+                    frame_elapsed = elapsed + speech_seconds + f / fps
+                    frame = frame_for(base, config, line, 1.0)
+                    frame = draw_frame_overlays(frame, config, line, 1.0, frame_elapsed,
+                                                total_seconds, title,
+                                                timings=timings, speech_seconds=speech_seconds,
+                                                current_override=len(line.text.split()))
+                    proc.stdin.write(frame.tobytes())
+                elapsed += speech_seconds + pause_seconds
         except BrokenPipeError:
             err = proc.stderr.read().decode(errors="ignore") if proc.stderr else ""
             raise RuntimeError(f"ffmpeg encode died: {err.strip().splitlines()[-1:] }")
