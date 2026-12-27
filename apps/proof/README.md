@@ -38,6 +38,35 @@ Other scripts:
 | `npm run typecheck` | `tsc --noEmit`, strict |
 | `npm run verify:mux` | muxes synthetic chunks and parses the MP4 box tree (runs in Node) |
 
+## Deploying it (Cloudflare Pages, free, no card)
+
+This is the persistent host for the M1 test build. The sandbox preview URL is
+session-scoped and dies whenever the sandbox recycles, so it is not a valid
+place to run a gate test.
+
+Cloudflare Pages on the free plan needs no payment details, has no bandwidth
+charge, allows 500 builds/month, and — unlike GitHub Pages on a free account —
+**builds from a private repository**. The site itself is public unless a
+Cloudflare Access policy is put in front of it.
+
+Project settings:
+
+| setting | value |
+| --- | --- |
+| Production branch | the working branch (not `main`) |
+| Build command | `cd apps/proof && npm ci && npm run build` |
+| Build output directory | `apps/proof/dist` |
+| Root directory | *(leave blank)* |
+| Environment variable | `NODE_VERSION=22` |
+
+The build was verified from a clean clone of the repository with those exact
+commands, which is what Cloudflare runs: `npm ci` installs 132 packages and
+`npm run build` emits 17 files totalling 4.6 MB. The largest file is the 2.8 MB
+pronunciation dictionary, well inside the 25 MiB per-file cap.
+
+`public/headtts/` is generated during the build by `scripts/sync-headtts.mjs`,
+not committed, so the CI checkout has nothing stale to serve.
+
 ## The six M1 criteria and how to produce each
 
 Work down the page. The report JSON at the bottom collects everything.
