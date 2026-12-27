@@ -3,6 +3,7 @@ import { CLIPS } from './clips';
 import { evaluateCamera } from './camera';
 import type {
   ActorCue,
+  Mood,
   ActorDef,
   ActorFrame,
   SceneDef,
@@ -38,6 +39,7 @@ function lerpAngle(from: number, to: number, t: number): number {
 interface ResolvedCue {
   atMs: number;
   clipId: string;
+  mood: Mood;
   previousClipId: string | null;
   from: Vec3;
   to: Vec3;
@@ -66,6 +68,7 @@ function resolveCues(actor: ActorDef): ResolvedCue[] {
     resolved.push({
       atMs: cue.atMs,
       clipId: cue.clip,
+      mood: cue.mood ?? 'neutral',
       previousClipId: index > 0 ? cues[index - 1].clip : null,
       from,
       to,
@@ -91,6 +94,7 @@ function actorFrameAt(actor: ActorDef, localMs: number): ActorFrame {
       facing: deg(actor.facingDeg),
       clipId: 'idle',
       clipTimeMs: localMs,
+      mood: 'neutral',
       transition: null,
     };
   }
@@ -119,6 +123,7 @@ function actorFrameAt(actor: ActorDef, localMs: number): ActorFrame {
     facing,
     clipId: cue.clipId,
     clipTimeMs: Math.max(0, elapsed),
+    mood: cue.mood,
     transition:
       cue.previousClipId && elapsed < BLEND_MS
         ? { fromClipId: cue.previousClipId, weight: clamp(elapsed / BLEND_MS, 0, 1) }
@@ -158,6 +163,7 @@ function sceneFrameAt(scene: SceneDef, localMs: number): SceneFrame {
     setId: scene.setId,
     localMs: clamped,
     shotId: `${scene.id}@${shot.atMs}`,
+    subject: subject?.actorId ?? '',
     actors,
     camera: { id: shot.camera, ...camera },
   };

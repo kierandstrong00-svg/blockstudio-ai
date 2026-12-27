@@ -28,6 +28,12 @@ export interface Rig {
   joints: Record<JointName, THREE.Object3D>;
   /** Blink state is driven from the engine, not the clip, so it survives blending. */
   eyes: THREE.Object3D[];
+  /** Pupils move for eye contact, independently of the clip. */
+  pupils: THREE.Object3D[];
+  /** Brows carry the expression: angle and height are the whole of it. */
+  brows: THREE.Object3D[];
+  /** Head edge length in metres, so the engine can size facial offsets. */
+  headSize: number;
   /** Mouth opening is driven by visemes, independently of the animation clip. */
   mouth: THREE.Object3D;
   dispose(): void;
@@ -38,6 +44,8 @@ export function buildRig(spec: CharacterSpec): Rig {
   const w = build.width;
   const disposables: Array<THREE.BufferGeometry | THREE.Material> = [];
   const eyes: THREE.Object3D[] = [];
+  const pupils: THREE.Object3D[] = [];
+  const brows: THREE.Object3D[] = [];
 
   const mat = (color: number, opts: { rough?: number; emissive?: number } = {}) => {
     const material = new THREE.MeshStandardMaterial({
@@ -125,12 +133,25 @@ export function buildRig(spec: CharacterSpec): Rig {
       dark,
     );
     eyes.push(eye);
-    box(
+    const pupil = box(
       head,
       [headSize * 0.05, headSize * 0.07, headSize * 0.03],
       [side * headSize * 0.22, socketY, headSize * 0.5],
       accent,
     );
+    pupil.userData.baseX = pupil.position.x;
+    pupils.push(pupil);
+
+    // Brows: a pivot group so the whole brow can tilt as well as rise. This is
+    // the cheapest expression channel there is — two boxes and a rotation —
+    // and it is the one viewers read first.
+    const brow = new THREE.Group();
+    brow.position.set(side * headSize * 0.22, socketY + headSize * 0.19, headSize * 0.47);
+    brow.userData.side = side;
+    brow.userData.baseY = brow.position.y;
+    head.add(brow);
+    box(brow, [headSize * 0.24, headSize * 0.05, headSize * 0.04], [0, 0, 0], hairMat);
+    brows.push(brow);
   }
 
   // Mouth: a separate mesh so lip-sync is a scale, never a texture swap.
@@ -214,6 +235,9 @@ export function buildRig(spec: CharacterSpec): Rig {
       shinR: rightLeg.knee,
     },
     eyes,
+    pupils,
+    brows,
+    headSize,
     mouth,
     dispose() {
       for (const item of disposables) item.dispose();
@@ -222,6 +246,11 @@ export function buildRig(spec: CharacterSpec): Rig {
 }
 
 export function applyPoseToRig(rig: Rig, joints: Partial<Record<JointName, [number, number, number]>>): void {
+  // Reset first: a pose is absolute, and clips legitimately omit joints (only
+  // `nod` and `look` touch the neck). Without this, any per-frame addition —
+  // eye contact, secondary motion — would accumulate on the omitted joints and
+  // the character would slowly corkscrew.
+  for (const joint of Object.values(rig.joints)) joint.rotation.set(0, 0, 0);
   for (const [name, rotation] of Object.entries(joints)) {
     const joint = rig.joints[name as JointName];
     if (!joint || !rotation) continue;

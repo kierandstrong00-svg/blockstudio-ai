@@ -5,7 +5,8 @@ import { blendPoses, sampleClip } from '../stage/clips';
 import { buildSet, type StageSet } from '../stage/sets';
 import { evaluateStory } from '../stage/director';
 import { getStory } from '../stage/stories';
-import type { ActorFrame, SetId, Story, StoryFrame } from '../stage/types';
+import { captionChunkAt, type CaptionChunk } from '../stage/captions';
+import type { ActorFrame, Mood, SetId, Story, StoryFrame } from '../stage/types';
 
 /**
  * The Stage 1 engine.
@@ -107,6 +108,38 @@ const POST_FRAGMENT = /* glsl */ `
   }
 `;
 
+/**
+ * Expressions are a small, explicit table rather than procedural noise: a brow
+ * angle has to mean the same thing every time or the character reads as broken.
+ * Numbers are fractions of head size, which is why the rig exposes it.
+ */
+interface Expression {
+  /** Brow height offset, in head-size fractions. Negative lowers. */
+  browLift: number;
+  /** Inner-end drop, in radians. Positive is the angry /\ shape. */
+  browTilt: number;
+  /** Rest width multiplier for the mouth. */
+  mouthX: number;
+  /** Rest height multiplier for the mouth. */
+  mouthY: number;
+}
+
+const EXPRESSIONS: Record<Mood, Expression> = {
+  neutral: { browLift: 0, browTilt: 0.03, mouthX: 1, mouthY: 1 },
+  happy: { browLift: 0.09, browTilt: -0.1, mouthX: 1.2, mouthY: 1.55 },
+  sad: { browLift: 0.05, browTilt: -0.26, mouthX: 0.86, mouthY: 0.7 },
+  tense: { browLift: -0.06, browTilt: 0.16, mouthX: 0.9, mouthY: 0.78 },
+  angry: { browLift: -0.1, browTilt: 0.34, mouthX: 0.8, mouthY: 0.62 },
+  fearful: { browLift: 0.13, browTilt: -0.2, mouthX: 0.72, mouthY: 2.1 },
+};
+
+/** How strongly a shot type makes the subject hold eye contact with the lens. */
+const LOOK_STRENGTH: Partial<Record<string, number>> = {
+  closeup: 0.75,
+  medium: 0.45,
+  lowAngle: 0.3,
+};
+
 interface SceneActors {
   sceneId: string;
   actors: Map<string, { rig: Rig; }>;
@@ -150,12 +183,23 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
   const crowdMeshes: THREE.InstancedMesh[] = [];
   const crowdGeometry = new THREE.BoxGeometry(0.42, 1.15, 0.3);
   const crowdMaterial = new THREE.MeshStandardMaterial({ color: 0x2f3646, roughness: 0.9 });
+  /** Static placement plus the phase each figure sways on. */
+  interface CrowdFigure {
+    x: number;
+    y: number;
+    z: number;
+    scale: number;
+    facing: number;
+    phase: number;
+  }
+  const crowdScenes: Array<{ mesh: THREE.InstancedMesh; figures: CrowdFigure[] }> = [];
   story.scenes.forEach((scene, sceneIndex) => {
     const count = scene.crowd ?? 0;
     if (count <= 0) return;
     const stageSet = sets.get(scene.setId);
     if (!stageSet) return;
-    const mesh = new THREE.InstancedMesh(crowdGeometry, crowdMaterial, Math.min(count, 48));
+    const total = Math.min(count, 48);
+    const mesh = new THREE.InstancedMesh(crowdGeometry, crowdMaterial, total);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     const rand = (n: number) => {
@@ -164,19 +208,59 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
     };
     const bounds = stageSet.bounds;
     const matrix = new THREE.Matrix4();
-    for (let i = 0; i < Math.min(count, 48); i += 1) {
+    const figures: CrowdFigure[] = [];
+    const tint = new THREE.Color();
+    for (let i = 0; i < total; i += 1) {
       const x = bounds.minX * 0.2 + rand(i) * bounds.maxX * 1.15;
       const z = bounds.minZ + 1.6 + rand(i + 31) * 2.2;
-      const scale = 0.9 + rand(i + 61) * 0.25;
-      matrix.makeRotationY(rand(i + 91) * Math.PI * 2);
+      const scale = 0.88 + rand(i + 61) * 0.32;
+      const facing = rand(i + 91) * Math.PI * 2;
+      const phase = rand(i + 127) * Math.PI * 2;
+      figures.push({ x, y: 0.58 * scale, z, scale, facing, phase });
+      matrix.makeRotationY(facing);
       matrix.scale(new THREE.Vector3(scale, scale, scale));
       matrix.setPosition(x, 0.58 * scale, z);
       mesh.setMatrixAt(i, matrix);
+      // A crowd in one colour reads as scenery; a crowd in a spread of similar
+      // dark tones reads as people.
+      tint.setHSL(0.58 + rand(i + 151) * 0.14, 0.16 + rand(i + 173) * 0.14, 0.16 + rand(i + 197) * 0.16);
+      mesh.setColorAt(i, tint);
     }
     mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     stageSet.scene.add(mesh);
     crowdMeshes.push(mesh);
+    crowdScenes.push({ mesh, figures });
   });
+
+  /**
+   * Figures breathe and shift weight. Static extras are the single clearest
+   * tell that a shot is a render rather than a place, and this costs one matrix
+   * write per figure.
+   */
+  const crowdMatrix = new THREE.Matrix4();
+  const crowdQuat = new THREE.Quaternion();
+  const crowdEuler = new THREE.Euler();
+  const crowdScale = new THREE.Vector3();
+  const crowdPosition = new THREE.Vector3();
+  const updateCrowd = (timeMs: number) => {
+    const t = timeMs / 1000;
+    for (const entry of crowdScenes) {
+      const { mesh, figures } = entry;
+      for (let i = 0; i < figures.length; i += 1) {
+        const figure = figures[i];
+        const sway = Math.sin(t * 0.9 + figure.phase) * 0.055;
+        const bob = Math.sin(t * 1.35 + figure.phase * 1.7) * 0.012;
+        crowdEuler.set(0, figure.facing + sway, 0);
+        crowdQuat.setFromEuler(crowdEuler);
+        crowdScale.setScalar(figure.scale);
+        crowdPosition.set(figure.x, figure.y + bob, figure.z);
+        crowdMatrix.compose(crowdPosition, crowdQuat, crowdScale);
+        mesh.setMatrixAt(i, crowdMatrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+  };
 
   // Characters are instantiated per scene, so two scenes can place the same
   // character in different places without sharing transforms.
@@ -234,15 +318,20 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
   // Burned-in captions. Drawn into a 2D canvas and composited over the frame,
   // because most Shorts are watched muted: the captions are part of the picture,
   // not an accessibility extra bolted on later.
+  //
+  // The canvas is created at the frame size. It previously was not (1024x512
+  // against a 9:16 frame), and because the quad is full-screen the type was
+  // stretched vertically by more than three — every caption was the wrong
+  // shape. Anything that draws into a full-screen quad has to match its aspect.
   const captionCanvas: HTMLCanvasElement | OffscreenCanvas | null =
     typeof document !== 'undefined'
       ? document.createElement('canvas')
       : typeof OffscreenCanvas !== 'undefined'
-        ? new OffscreenCanvas(1024, 512)
+        ? new OffscreenCanvas(width, height)
         : null;
   if (captionCanvas) {
-    captionCanvas.width = 1024;
-    captionCanvas.height = 512;
+    captionCanvas.width = width;
+    captionCanvas.height = height;
   }
   const captionCtx = captionCanvas
     ? (captionCanvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null)
@@ -263,56 +352,107 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
     quad.frustumCulled = false;
     captionScene.add(quad);
   }
-  let lastCaption = '\u0000';
+  let lastCaptionKey = '\u0000';
 
-  const drawCaption = (text: string) => {
+  const CAPTION_FAMILY = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+  const CAPTION_ACCENT = '#ffd93d';
+  const POP_MS = 160;
+
+  /**
+   * Draws the current word chunk. Two or three words, the spoken one picked out
+   * in accent, everything outlined so it survives a bright sky behind it.
+   */
+  const drawCaption = (chunk: CaptionChunk | null, timeMs: number) => {
     if (!captionCtx || !captionCanvas || !captionTexture) return;
-    captionCtx.clearRect(0, 0, captionCanvas.width, captionCanvas.height);
-    if (!text) {
+    const W = captionCanvas.width;
+    const H = captionCanvas.height;
+    captionCtx.setTransform(1, 0, 0, 1, 0, 0);
+    captionCtx.globalAlpha = 1;
+    captionCtx.clearRect(0, 0, W, H);
+    if (!chunk) {
       captionTexture.needsUpdate = true;
       return;
     }
-    const maxWidth = captionCanvas.width * 0.84;
-    const fontSize = 46;
-    captionCtx.font = `700 ${fontSize}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
-    captionCtx.textAlign = 'center';
+
+    const entries = chunk.words
+      .map((word, index) => ({ text: word.text.trim(), index }))
+      .filter((entry) => entry.text.length > 0);
+    if (entries.length === 0) {
+      captionTexture.needsUpdate = true;
+      return;
+    }
+
+    const sizeFraction = entries.length === 1 ? 0.084 : entries.length === 2 ? 0.074 : 0.062;
+    const fontSize = Math.round(H * sizeFraction);
+    captionCtx.font = `800 ${fontSize}px ${CAPTION_FAMILY}`;
+    captionCtx.textAlign = 'left';
     captionCtx.textBaseline = 'middle';
 
-    // Greedy wrap by measured width, max three lines.
-    const words = text.split(/\s+/);
-    const lines: string[] = [];
-    let current = '';
-    for (const word of words) {
-      const candidate = current ? `${current} ${word}` : word;
-      if (captionCtx.measureText(candidate).width > maxWidth && current) {
-        lines.push(current);
-        current = word;
-      } else {
-        current = candidate;
+    // Lay the chunk out by measured width, at most two lines.
+    const maxWidth = W * 0.88;
+    const space = captionCtx.measureText(' ').width;
+    const widths = entries.map((entry) => captionCtx.measureText(entry.text).width);
+    const rows: Array<Array<{ text: string; index: number; width: number }>> = [[]];
+    let rowWidth = 0;
+    entries.forEach((entry, i) => {
+      const width = widths[i];
+      const projected = rowWidth === 0 ? width : rowWidth + space + width;
+      if (projected > maxWidth && rowWidth > 0 && rows.length < 2) {
+        rows.push([]);
+        rowWidth = 0;
       }
-      if (lines.length === 3) break;
-    }
-    if (current && lines.length < 3) lines.push(current);
-
-    const lineHeight = fontSize * 1.28;
-    const startY = captionCanvas.height - 96 - (lines.length - 1) * lineHeight;
-
-    lines.forEach((line, index) => {
-      const y = startY + index * lineHeight;
-      captionCtx.lineWidth = 10;
-      captionCtx.strokeStyle = 'rgba(0,0,0,0.85)';
-      captionCtx.strokeText(line, captionCanvas.width / 2, y);
-      captionCtx.fillStyle = '#ffffff';
-      captionCtx.fillText(line, captionCanvas.width / 2, y);
+      rows[rows.length - 1].push({ text: entry.text, index: entry.index, width });
+      rowWidth = rowWidth === 0 ? width : rowWidth + space + width;
     });
+
+    const lineHeight = fontSize * 1.1;
+    const blockHeight = rows.length * lineHeight;
+    const centreY = H * 0.7;
+
+    // Entrance: a short scale-and-rise so a new chunk lands with intent instead
+    // of snapping on.
+    const elapsed = Math.max(0, timeMs - chunk.startedAtMs);
+    const pop = Math.min(1, elapsed / POP_MS);
+    const eased = 1 - Math.pow(1 - pop, 3);
+    const scale = 0.9 + 0.1 * eased;
+
+    captionCtx.save();
+    captionCtx.translate(W / 2, centreY);
+    captionCtx.scale(scale, scale);
+    captionCtx.globalAlpha = 0.35 + 0.65 * eased;
+    captionCtx.lineJoin = 'round';
+    captionCtx.miterLimit = 2;
+
+    rows.forEach((row, rowIndex) => {
+      const total = row.reduce((sum, item) => sum + item.width, 0) + space * (row.length - 1);
+      let x = -total / 2;
+      const y = -blockHeight / 2 + rowIndex * lineHeight + lineHeight / 2;
+      for (const item of row) {
+        const active = item.index === chunk.active;
+        captionCtx.shadowColor = 'rgba(0,0,0,0.55)';
+        captionCtx.shadowBlur = fontSize * 0.22;
+        captionCtx.shadowOffsetY = fontSize * 0.06;
+        captionCtx.lineWidth = fontSize * 0.2;
+        captionCtx.strokeStyle = 'rgba(0,0,0,0.92)';
+        captionCtx.strokeText(item.text, x, y);
+        captionCtx.shadowColor = 'transparent';
+        captionCtx.shadowBlur = 0;
+        captionCtx.shadowOffsetY = 0;
+        captionCtx.fillStyle = active ? CAPTION_ACCENT : '#ffffff';
+        captionCtx.fillText(item.text, x, y);
+        x += item.width + space;
+      }
+    });
+
+    captionCtx.restore();
     captionTexture.needsUpdate = true;
   };
 
-  const captionAt = (timeMs: number): string => {
+  const captionAt = (timeMs: number): CaptionChunk | null => {
     for (const cue of story.captions) {
-      if (timeMs >= cue.atMs && timeMs < cue.atMs + cue.durationMs) return cue.text;
+      if (timeMs >= cue.atMs && timeMs < cue.atMs + cue.durationMs) return captionChunkAt(cue, timeMs);
     }
-    return '';
+    return null;
   };
 
   let visemeOpen = 0;
@@ -320,16 +460,29 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
   let lastFrame: StoryFrame | null = null;
 
   /** Apply one scene's actor states to its rigs. */
-  const applyActors = (sceneFrame: StoryFrame['primary'], timeMs: number) => {
+  const applyActors = (
+    sceneFrame: StoryFrame['primary'],
+    timeMs: number,
+    look: { cameraPos: THREE.Vector3; strength: number },
+  ) => {
     const rigs = actorsForScene(sceneFrame.sceneId);
     for (const actorFrame of sceneFrame.actors) {
       const entry = rigs.get(actorFrame.actorId);
       if (!entry) continue;
-      applyActor(entry.rig, actorFrame, timeMs);
+      // Only the actor the shot is framed on makes eye contact; everyone else
+      // keeps playing to the scene, or the frame fills with people staring.
+      const strength = actorFrame.actorId === sceneFrame.subject ? look.strength : 0;
+      applyActor(entry.rig, actorFrame, timeMs, look.cameraPos, strength);
     }
   };
 
-  const applyActor = (rig: Rig, actorFrame: ActorFrame, timeMs: number) => {
+  const applyActor = (
+    rig: Rig,
+    actorFrame: ActorFrame,
+    timeMs: number,
+    cameraPos: THREE.Vector3 | null,
+    lookStrength: number,
+  ) => {
     rig.root.position.set(actorFrame.position[0], actorFrame.position[1], actorFrame.position[2]);
     rig.root.rotation.y = actorFrame.facing;
 
@@ -346,35 +499,77 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
     applyPoseToRig(rig, pose);
     rig.root.position.y = actorFrame.position[1] + offsetY;
 
+    // Eye contact. Yaw is clamped to what a neck can actually do, then split
+    // between neck and head so the turn is not a single hinge.
+    let localYaw = 0;
+    if (cameraPos && lookStrength > 0) {
+      const dx = cameraPos.x - actorFrame.position[0];
+      const dz = cameraPos.z - actorFrame.position[2];
+      let delta = Math.atan2(dx, dz) - actorFrame.facing;
+      delta = Math.atan2(Math.sin(delta), Math.cos(delta));
+      localYaw = Math.max(-0.62, Math.min(0.62, delta)) * lookStrength;
+      rig.joints.head.rotation.y += localYaw * 0.8;
+      rig.joints.neck.rotation.y += localYaw * 0.25;
+      rig.joints.head.rotation.x -= 0.06 * lookStrength;
+    }
+
     // Blink: derived from time so it is identical on every render of a frame.
     const blinkPhase = ((timeMs / 1000) * 0.37) % 1;
     const blink = blinkPhase > 0.94 ? 0.12 : 1;
     for (const eye of rig.eyes) eye.scale.y = blink;
 
-    // Mouth follows the narration only for characters who are talking.
+    // Expression: brows carry most of it, the mouth rest shape carries the rest.
+    const expression = EXPRESSIONS[actorFrame.mood] ?? EXPRESSIONS.neutral;
+    for (const brow of rig.brows) {
+      const side = (brow.userData.side as number) || 1;
+      const baseY = (brow.userData.baseY as number) ?? brow.position.y;
+      brow.position.y = baseY + rig.headSize * expression.browLift * 0.32;
+      brow.rotation.z = side * expression.browTilt;
+    }
+    for (const pupil of rig.pupils) {
+      const baseX = (pupil.userData.baseX as number) ?? pupil.position.x;
+      pupil.position.x = baseX + localYaw * rig.headSize * 0.07;
+    }
+
+    // Mouth follows the narration for characters who are talking, offset by the
+    // expression's rest shape (a fearful mouth is open even in silence).
     const talking = actorFrame.clipId === 'talk' || actorFrame.clipId === 'nod';
     const open = talking ? visemeOpen : 0;
     const wide = talking ? visemeWide : 0;
-    rig.mouth.scale.y = 1 + open * 3.4;
-    rig.mouth.scale.x = 1 + wide * 1.9;
+    rig.mouth.scale.x = expression.mouthX + wide * 1.6;
+    rig.mouth.scale.y = expression.mouthY + open * 2.8;
   };
 
   const renderScene = (sceneFrame: StoryFrame['primary'], target: THREE.WebGLRenderTarget, timeMs: number) => {
     const stageSet = sets.get(sceneFrame.setId);
     if (!stageSet) return;
-    applyActors(sceneFrame, timeMs);
     camera.fov = sceneFrame.camera.fov;
+
+    // Handheld: a shoulder-held camera is never perfectly still. Two detuned
+    // sines give a drift that never obviously repeats, and because it is a pure
+    // function of time the same frame renders identically on resume.
+    const t = timeMs / 1000;
+    const amplitude = sceneFrame.camera.id === 'orbit' ? 0.024 : sceneFrame.camera.id === 'wide' ? 0.02 : 0.012;
+    const driftX = Math.sin(t * 1.7 + 0.4) * 0.6 + Math.sin(t * 3.1 + 2.2) * 0.4;
+    const driftY = Math.sin(t * 2.3 + 1.1) * 0.6 + Math.sin(t * 4.3 + 0.7) * 0.4;
+
     camera.position.set(
-      sceneFrame.camera.position[0],
-      sceneFrame.camera.position[1],
+      sceneFrame.camera.position[0] + driftX * amplitude,
+      sceneFrame.camera.position[1] + driftY * amplitude * 0.7,
       sceneFrame.camera.position[2],
     );
     camera.lookAt(
-      sceneFrame.camera.target[0],
-      sceneFrame.camera.target[1],
+      sceneFrame.camera.target[0] + driftX * amplitude * 0.45,
+      sceneFrame.camera.target[1] + driftY * amplitude * 0.45,
       sceneFrame.camera.target[2],
     );
     camera.updateProjectionMatrix();
+
+    applyActors(sceneFrame, timeMs, {
+      cameraPos: camera.position,
+      strength: LOOK_STRENGTH[sceneFrame.camera.id] ?? 0,
+    });
+
     renderer.setRenderTarget(target);
     renderer.clear();
     renderer.render(stageSet.scene, camera);
@@ -386,6 +581,7 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
     const state = evaluateStory(story, timeMs);
     lastFrame = state;
 
+    updateCrowd(timeMs);
     renderScene(state.primary, primaryTarget, timeMs);
 
     const crossfading = state.secondary !== null && state.mix > 0;
@@ -402,15 +598,23 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
     renderer.clear();
     renderer.render(postScene, postCamera);
 
-    const caption = captionAt(timeMs);
-    if (caption !== lastCaption) {
-      lastCaption = caption;
-      drawCaption(caption);
-    }
-    if (caption && captionTexture) {
-      renderer.autoClear = false;
-      renderer.render(captionScene, captionCamera);
-      renderer.autoClear = true;
+    const chunk = captionAt(timeMs);
+    if (chunk) {
+      // Redraw when the chunk or the spoken word changes — and every frame for
+      // the first moments of a chunk, while its entrance animates.
+      const animating = timeMs - chunk.startedAtMs < POP_MS + 20;
+      if (chunk.key !== lastCaptionKey || animating) {
+        lastCaptionKey = chunk.key;
+        drawCaption(chunk, timeMs);
+      }
+      if (captionTexture) {
+        renderer.autoClear = false;
+        renderer.render(captionScene, captionCamera);
+        renderer.autoClear = true;
+      }
+    } else if (lastCaptionKey !== '\u0000') {
+      lastCaptionKey = '\u0000';
+      drawCaption(null, timeMs);
     }
   }
 

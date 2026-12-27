@@ -107,6 +107,104 @@ for (const [id, story] of Object.entries(STORIES)) {
 const crowds = Object.values(STORIES).filter((story) => story.scenes.some((scene) => (scene.crowd ?? 0) > 0));
 check('at least one story uses a crowd', crowds.length >= 1, `${crowds.length} stories`);
 
+// -------------------------------------------------------------- captions
+// Captions are drawn two or three words at a time with the spoken word picked
+// out, so the thing that can break is the chunking: a lost word, an empty
+// chunk, or a moment inside a cue with nothing on screen.
+const captionsEntry = join(outDir, 'captions.mjs');
+execFileSync(
+  'npx',
+  ['esbuild', 'src/stage/captions.ts', '--bundle', '--format=esm', '--platform=neutral', `--outfile=${captionsEntry}`],
+  { stdio: 'pipe' },
+);
+const { captionChunkAt, chunkWords, MAX_CHUNK_WORDS } = await import(captionsEntry);
+
+const captionedStories = Object.entries(STORIES).filter(([, story]) => story.captions.length > 0);
+check('the shelf has captioned stories', captionedStories.length >= 1, `${captionedStories.length} stories`);
+
+let cuesWithoutWords = 0;
+let misorderedWords = 0;
+let textDrift = 0;
+let oversizeChunks = 0;
+let lostChunks = 0;
+let maxObservedChunk = 0;
+const captionReport = [];
+
+for (const [id, story] of captionedStories) {
+  let chunkTotal = 0;
+  for (const cue of story.captions) {
+    if (!cue.words || cue.words.length === 0) {
+      cuesWithoutWords += 1;
+      continue;
+    }
+    const joined = cue.words.map((word) => word.text).join(' ');
+    if (joined !== cue.text.trim().split(/\s+/).join(' ')) textDrift += 1;
+
+    let previous = -Infinity;
+    for (const word of cue.words) {
+      // Timings are rounded to whole milliseconds, so allow a 2 ms overlap.
+      if (!(word.durationMs > 0) || word.atMs < previous - 2) misorderedWords += 1;
+      previous = Math.max(previous, word.atMs + word.durationMs);
+    }
+    const lastWord = cue.words[cue.words.length - 1];
+    if (lastWord.atMs + lastWord.durationMs > cue.atMs + cue.durationMs + 400) misorderedWords += 1;
+
+    const chunks = chunkWords(cue.words);
+    chunkTotal += chunks.length;
+    for (const chunk of chunks) {
+      maxObservedChunk = Math.max(maxObservedChunk, chunk.length);
+      if (chunk.length > MAX_CHUNK_WORDS) oversizeChunks += 1;
+      if (chunk.length === 0) lostChunks += 1;
+    }
+    // Every instant of the cue must resolve to a chunk with a real active word.
+    for (let t = cue.atMs; t < cue.atMs + cue.durationMs; t += 100) {
+      const chunk = captionChunkAt(cue, t);
+      if (!chunk || chunk.words.length === 0) {
+        lostChunks += 1;
+        break;
+      }
+      if (chunk.active < 0 || chunk.active >= chunk.words.length) {
+        lostChunks += 1;
+        break;
+      }
+    }
+  }
+  captionReport.push(`${id}: ${story.captions.length} cues / ${chunkTotal} chunks`);
+}
+
+check('every caption carries word timings', cuesWithoutWords === 0, `${cuesWithoutWords} cues without words`);
+check('word timings are ordered and inside their cue', misorderedWords === 0, `${misorderedWords} bad timings`);
+check('caption text matches its word track exactly', textDrift === 0, `${textDrift} mismatches`);
+check(`no caption chunk exceeds ${MAX_CHUNK_WORDS} words`, oversizeChunks === 0, `max ${maxObservedChunk} words`);
+check('every moment of a caption resolves to a chunk', lostChunks === 0, `${lostChunks} holes`);
+
+// ------------------------------------------------------------- expression
+// Every actor frame has to carry a mood, and the shelf has to actually use the
+// range — a table nobody sets is dead code pretending to be a feature.
+const MOODS = ['neutral', 'happy', 'sad', 'tense', 'angry', 'fearful'];
+let badMoods = 0;
+let missingSubject = 0;
+const moodReport = [];
+
+for (const [id, story] of Object.entries(STORIES)) {
+  const moodsSeen = new Set();
+  for (let t = 0; t < story.durationMs; t += 500) {
+    const state = evaluateStory(story, t);
+    if (!state.primary.actors.some((actor) => actor.actorId === state.primary.subject)) missingSubject += 1;
+    for (const actor of state.primary.actors) {
+      if (!MOODS.includes(actor.mood)) badMoods += 1;
+      else moodsSeen.add(actor.mood);
+    }
+  }
+  if (id !== 'showcase') {
+    check(`story "${id}" uses more than one expression`, moodsSeen.size >= 2, [...moodsSeen].sort().join(', '));
+  }
+  moodReport.push(`${id}: ${[...moodsSeen].sort().join('/')}`);
+}
+
+check('every actor frame carries a known mood', badMoods === 0, `${badMoods} bad moods`);
+check('every shot has a subject that is in the scene', missingSubject === 0, `${missingSubject} missing`);
+
 // A compiled story must remain renderable: sample it like the demo.
 const compiled = STORIES[storyIds.find((id) => id !== 'showcase') ?? storyIds[0]];
 let compiledProblems = 0;
@@ -294,5 +392,7 @@ for (const entry of checks) {
   console.log(`${entry.pass ? 'PASS' : 'FAIL'}  ${entry.name}${entry.detail ? `  [${entry.detail}]` : ''}`);
 }
 console.log(`\npacing: ${pacingReport.join(' | ')}`);
+console.log(`captions: ${captionReport.join(' | ')}`);
+console.log(`moods: ${moodReport.join(' | ')}`);
 const failed = checks.filter((entry) => !entry.pass).length;
 console.log(`\n${checks.length - failed}/${checks.length} checks passed`);

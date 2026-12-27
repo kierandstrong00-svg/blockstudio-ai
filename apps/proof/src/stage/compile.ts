@@ -1,5 +1,6 @@
 import { CAMERA_PRESET_IDS, SET_BOUNDS } from './catalog';
 import { CLIPS } from './clips';
+import { estimateWordTimings } from './captions';
 import type {
   ActorCue,
   ActorDef,
@@ -136,6 +137,7 @@ function buildScene(
       cues.push({
         atMs: cursorMs,
         clip: CLIPS[clip] ? clip : 'idle',
+        ...(entry.line.mood ? { mood: entry.line.mood } : {}),
         ...(target ? { to: target, moveMs: entry.durationMs } : {}),
         facingDeg: present ? facingToward(home, facingTarget) : undefined,
       });
@@ -260,10 +262,16 @@ export function compileStory(script: StoryScript): Story {
   let captionCursor = 0;
   script.lines.forEach((line, index) => {
     const durationMs = durations[index];
+    const atMs = captionCursor + 60;
+    const cueMs = Math.max(500, durationMs - 140);
     captions.push({
-      atMs: captionCursor + 60,
-      durationMs: Math.max(500, durationMs - 140),
+      atMs,
+      durationMs: cueMs,
       text: line.text,
+      // No narration track exists yet, so word timings are estimated from the
+      // line length. When TTS lands it replaces this array and nothing else
+      // changes — the renderer only ever reads word timings.
+      words: estimateWordTimings(line.text, atMs, cueMs),
     });
     captionCursor += durationMs;
   });

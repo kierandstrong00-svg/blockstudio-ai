@@ -49,6 +49,14 @@ export type CameraPresetId = 'wide' | 'medium' | 'closeup' | 'overShoulder' | 'l
 
 export type TransitionKind = 'cut' | 'crossfade' | 'fade';
 
+/**
+ * Emotional state of a character for a beat. Purely a rig-level instruction:
+ * the engine turns it into brow angle, lid droop and mouth rest shape. Kept as
+ * data so writers (and later the AI Director) can set it per line without
+ * touching animation code.
+ */
+export type Mood = 'neutral' | 'happy' | 'sad' | 'tense' | 'angry' | 'fearful';
+
 /** One animation clip. Adding a clip means adding a registry entry, nothing else. */
 export interface Clip {
   id: string;
@@ -65,6 +73,8 @@ export interface ActorCue {
   /** Milliseconds from the start of the scene. */
   atMs: number;
   clip: string;
+  /** Facial expression held for this beat. */
+  mood?: Mood;
   /** World position to travel to. Omit to stay put. */
   to?: Vec3;
   /** How long the travel takes. Defaults to 1200 ms. */
@@ -106,11 +116,24 @@ export interface SceneDef {
   shots: ShotDef[];
 }
 
+/**
+ * A single spoken word, timed. Produced by the compiler when narration has not
+ * been synthesised yet (evenly distributed by length) and replaced with real
+ * timings once a TTS word track exists. The renderer only ever sees this.
+ */
+export interface CaptionWord {
+  text: string;
+  atMs: number;
+  durationMs: number;
+}
+
 /** One burned-in caption. Timed from narration when available, else estimated. */
 export interface CaptionCue {
   atMs: number;
   durationMs: number;
   text: string;
+  /** Word-level timings; when present the caption is drawn in word chunks. */
+  words?: CaptionWord[];
 }
 
 export interface Story {
@@ -145,6 +168,8 @@ export interface ScriptLine {
   cast: string[];
   /** Animation clip the lead character plays. Defaults to idle/talk alternation. */
   action?: string;
+  /** Expression held for this beat. Defaults to neutral. */
+  mood?: Mood;
   /** Override the generated camera choice. */
   camera?: CameraPresetId;
   /** Background figures, 0-48. */
@@ -169,6 +194,8 @@ export interface ActorFrame {
   facing: number;
   clipId: string;
   clipTimeMs: number;
+  /** Expression the rig should hold, resolved from the actor's cues. */
+  mood: Mood;
   /** Blend weight against the previous clip, 0..1, for smooth action changes. */
   transition: { fromClipId: string; weight: number } | null;
 }
@@ -185,6 +212,8 @@ export interface SceneFrame {
   setId: SetId;
   localMs: number;
   shotId: string;
+  /** Actor this shot is framed on. The engine uses it for eye contact. */
+  subject: string;
   actors: ActorFrame[];
   camera: CameraFrame;
 }
