@@ -14,6 +14,7 @@ import {
 } from './render/validate';
 import { collectCapabilities, type CapabilityReport } from './lib/capabilities';
 import { synthesizeNarration, visemeAt, type NarrationResult } from './tts/headtts';
+import { runTtsDiagnostic, type DiagnosticStage } from './tts/diagnose';
 
 type Phase = 'idle' | 'running' | 'paused' | 'done' | 'error';
 
@@ -61,6 +62,8 @@ export default function App() {
   const [playback, setPlayback] = useState<PlaybackProbe | null>(null);
   const [shareStatus, setShareStatus] = useState<string | null>(null);
   const [narrInExport, setNarrInExport] = useState(true);
+  const [diag, setDiag] = useState<DiagnosticStage[] | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
   const [playbackNote, setPlaybackNote] = useState('');
   const [notes, setNotes] = useState('');
 
@@ -288,6 +291,29 @@ export default function App() {
     void startRun(resumePoint.frame, resumePoint.jobId, false);
     setInterruption((prev) => (prev ? { ...prev, resumedFrom: resumePoint.frame } : null));
   }, [resumePoint, startRun]);
+
+  const handleDiagnose = useCallback(async () => {
+    setDiag([]);
+    setDiagBusy(true);
+    try {
+      const root = new URL(import.meta.env.BASE_URL, window.location.origin).href;
+      await runTtsDiagnostic(
+        `${root}headtts/modules/worker-tts.mjs`,
+        `${root}headtts/dictionaries`,
+        async (onProgress) => {
+          const value = await synthesizeNarration({ text: 'Diagnostic check.', onProgress });
+          return {
+            durationMs: value.durationMs,
+            visemeFrames: value.visemeFrames.length,
+            visemesValid: value.visemesValid,
+          };
+        },
+        (stage) => setDiag((previous) => [...(previous ?? []), stage]),
+      );
+    } finally {
+      setDiagBusy(false);
+    }
+  }, []);
 
   const handleNarrate = useCallback(async () => {
     setNarrBusy(true);
@@ -833,6 +859,25 @@ export default function App() {
           />
           Include narration audio + lip-sync in the export
         </label>
+
+        <div className="row" style={{ marginTop: 10 }}>
+          <button onClick={() => void handleDiagnose()} disabled={diagBusy}>
+            {diagBusy ? 'Diagnosing…' : 'Diagnose TTS'}
+          </button>
+        </div>
+        <p className="note">
+          Runs the pipeline stage by stage and stops at the first failure. Use this
+          instead of guessing why narration produces no audio.
+        </p>
+        {diag && diag.length > 0 && (
+          <div className="note" style={{ display: 'grid', gap: 4, marginTop: 8 }}>
+            {diag.map((stage) => (
+              <div key={stage.name} style={{ color: stage.ok ? undefined : '#ff5c6a' }}>
+                {stage.ok ? 'PASS' : 'FAIL'} · {stage.name} · {stage.detail} · {stage.ms} ms
+              </div>
+            ))}
+          </div>
+        )}
         {narrStatus && <p className="note">{narrStatus}</p>}
         {narrError && <p className="note warn">{narrError}</p>}
 
