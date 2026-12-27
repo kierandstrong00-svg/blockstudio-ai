@@ -1,0 +1,31 @@
+{
+  "name": "@blockstudio/proof",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "M1 Device Proof: measures Android browser rendering capability and produces a real 720p MP4",
+  "scripts": {
+    "sync": "node scripts/sync-headtts.mjs",
+    "dev": "node scripts/sync-headtts.mjs && vite --host 0.0.0.0 --port 5173",
+    "build": "node scripts/sync-headtts.mjs && vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 4173",
+    "typecheck": "tsc --noEmit",
+    "verify:mux": "node scripts/verify-mux.mjs"
+  },
+  "dependencies": {
+    "@met4citizen/headtts": "^2.0.0",
+    "idb": "^8.0.4",
+    "mp4-muxer": "^5.2.2",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "three": "0.188.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/three": "0.188.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "typescript": "^5.7.0",
+    "vite": "^7.0.0"
+  }
+}

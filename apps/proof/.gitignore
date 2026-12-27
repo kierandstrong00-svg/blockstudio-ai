@@ -1,0 +1,6 @@
+node_modules/
+dist/
+# Vendored verbatim from @met4citizen/headtts by scripts/sync-headtts.mjs
+public/headtts/
+verify-sample.mp4
+.DS_Store
