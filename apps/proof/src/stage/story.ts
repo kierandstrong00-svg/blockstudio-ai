@@ -22,6 +22,7 @@ export const DEMO_STORY: Story = {
   fps: 30,
   durationMs: 30_000,
   outroMs: 900,
+  captions: [],
   scenes: [
     {
       id: 'scene-1',

@@ -35,6 +35,8 @@ export interface JobSpec {
    * does not change the behaviour of any existing job.
    */
   visemes?: VisemeTrackPoint[] | null;
+  /** Which story to render. Resolved by the worker from the story shelf. */
+  storyId?: string;
 }
 
 export interface AudioPayload {

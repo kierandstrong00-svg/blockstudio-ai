@@ -37,6 +37,34 @@ export const CHARACTERS: Record<string, CharacterSpec> = {
     },
     hair: 'spikes',
   },
+  child: {
+    id: 'child',
+    name: 'The boy',
+    build: 'small',
+    palette: {
+      skin: 0xe0b088,
+      top: 0x6f7f5a,
+      bottoms: 0x3a3a44,
+      shoes: 0x2b2118,
+      hair: 0x4a3524,
+      accent: 0xd8c27a,
+    },
+    hair: 'short',
+  },
+  soldier: {
+    id: 'soldier',
+    name: 'Soldier',
+    build: 'tall',
+    palette: {
+      skin: 0xc08a63,
+      top: 0x4a5340,
+      bottoms: 0x3f4534,
+      shoes: 0x241f1a,
+      hair: 0x24211c,
+      accent: 0x9aa87a,
+    },
+    hair: 'cap',
+  },
   nia: {
     id: 'nia',
     name: 'Nia',
@@ -55,7 +83,7 @@ export const CHARACTERS: Record<string, CharacterSpec> = {
 
 export const CHARACTER_IDS = Object.keys(CHARACTERS);
 
-export const SET_IDS: SetId[] = ['corridor', 'rooftop'];
+export const SET_IDS: SetId[] = ['corridor', 'rooftop', 'town', 'workshop'];
 
 /**
  * Walkable area per set. Declared here (not in sets.ts) so the story validator
@@ -65,6 +93,8 @@ export const SET_IDS: SetId[] = ['corridor', 'rooftop'];
 export const SET_BOUNDS: Record<SetId, { minX: number; maxX: number; minZ: number; maxZ: number }> = {
   corridor: { minX: -6.2, maxX: 6.2, minZ: -4.0, maxZ: 4.2 },
   rooftop: { minX: -7.2, maxX: 7.2, minZ: -5.2, maxZ: 5.2 },
+  town: { minX: -8.0, maxX: 8.0, minZ: -6.0, maxZ: 6.0 },
+  workshop: { minX: -5.0, maxX: 5.0, minZ: -4.0, maxZ: 4.0 },
 };
 
 export const CAMERA_PRESET_IDS: CameraPresetId[] = [

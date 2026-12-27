@@ -4,7 +4,7 @@ import { applyPoseToRig, buildRig, type Rig } from '../stage/rig';
 import { blendPoses, sampleClip } from '../stage/clips';
 import { buildSet, type StageSet } from '../stage/sets';
 import { evaluateStory } from '../stage/director';
-import { DEMO_STORY } from '../stage/story';
+import { getStory } from '../stage/stories';
 import type { ActorFrame, SetId, Story, StoryFrame } from '../stage/types';
 
 /**
@@ -114,7 +114,7 @@ interface SceneActors {
 
 export function createStageEngine(options: StageEngineOptions): StageFrameEngine {
   const { canvas, width, height, fps, postFx, preserveDrawingBuffer = false } = options;
-  const story = options.story ?? DEMO_STORY;
+  const story = options.story ?? getStory('clocks');
 
   const renderer = new THREE.WebGLRenderer({
     canvas: canvas as HTMLCanvasElement,
@@ -143,6 +143,40 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
     }
   };
   collectSets();
+
+  // Crowds: one InstancedMesh per scene that asks for figures. Rigid boxes are
+  // enough at this distance, and a single instanced draw keeps 48 people almost
+  // free. Placement is seeded, so it is identical on every render.
+  const crowdMeshes: THREE.InstancedMesh[] = [];
+  const crowdGeometry = new THREE.BoxGeometry(0.42, 1.15, 0.3);
+  const crowdMaterial = new THREE.MeshStandardMaterial({ color: 0x2f3646, roughness: 0.9 });
+  story.scenes.forEach((scene, sceneIndex) => {
+    const count = scene.crowd ?? 0;
+    if (count <= 0) return;
+    const stageSet = sets.get(scene.setId);
+    if (!stageSet) return;
+    const mesh = new THREE.InstancedMesh(crowdGeometry, crowdMaterial, Math.min(count, 48));
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    const rand = (n: number) => {
+      const value = Math.sin((n + 1) * 12.9898 + sceneIndex * 78.233) * 43758.5453;
+      return value - Math.floor(value);
+    };
+    const bounds = stageSet.bounds;
+    const matrix = new THREE.Matrix4();
+    for (let i = 0; i < Math.min(count, 48); i += 1) {
+      const x = bounds.minX * 0.2 + rand(i) * bounds.maxX * 1.15;
+      const z = bounds.minZ + 1.6 + rand(i + 31) * 2.2;
+      const scale = 0.9 + rand(i + 61) * 0.25;
+      matrix.makeRotationY(rand(i + 91) * Math.PI * 2);
+      matrix.scale(new THREE.Vector3(scale, scale, scale));
+      matrix.setPosition(x, 0.58 * scale, z);
+      mesh.setMatrixAt(i, matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    stageSet.scene.add(mesh);
+    crowdMeshes.push(mesh);
+  });
 
   // Characters are instantiated per scene, so two scenes can place the same
   // character in different places without sharing transforms.
@@ -196,6 +230,90 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
   const postQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), postMaterial);
   postQuad.frustumCulled = false;
   postScene.add(postQuad);
+
+  // Burned-in captions. Drawn into a 2D canvas and composited over the frame,
+  // because most Shorts are watched muted: the captions are part of the picture,
+  // not an accessibility extra bolted on later.
+  const captionCanvas: HTMLCanvasElement | OffscreenCanvas | null =
+    typeof document !== 'undefined'
+      ? document.createElement('canvas')
+      : typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(1024, 512)
+        : null;
+  if (captionCanvas) {
+    captionCanvas.width = 1024;
+    captionCanvas.height = 512;
+  }
+  const captionCtx = captionCanvas
+    ? (captionCanvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null)
+    : null;
+  const captionTexture = captionCanvas ? new THREE.CanvasTexture(captionCanvas as HTMLCanvasElement) : null;
+  const captionScene = new THREE.Scene();
+  const captionCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  if (captionTexture) {
+    captionTexture.colorSpace = THREE.SRGBColorSpace;
+    const captionMaterial = new THREE.MeshBasicMaterial({
+      map: captionTexture,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), captionMaterial);
+    quad.frustumCulled = false;
+    captionScene.add(quad);
+  }
+  let lastCaption = '\u0000';
+
+  const drawCaption = (text: string) => {
+    if (!captionCtx || !captionCanvas || !captionTexture) return;
+    captionCtx.clearRect(0, 0, captionCanvas.width, captionCanvas.height);
+    if (!text) {
+      captionTexture.needsUpdate = true;
+      return;
+    }
+    const maxWidth = captionCanvas.width * 0.84;
+    const fontSize = 46;
+    captionCtx.font = `700 ${fontSize}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+    captionCtx.textAlign = 'center';
+    captionCtx.textBaseline = 'middle';
+
+    // Greedy wrap by measured width, max three lines.
+    const words = text.split(/\s+/);
+    const lines: string[] = [];
+    let current = '';
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (captionCtx.measureText(candidate).width > maxWidth && current) {
+        lines.push(current);
+        current = word;
+      } else {
+        current = candidate;
+      }
+      if (lines.length === 3) break;
+    }
+    if (current && lines.length < 3) lines.push(current);
+
+    const lineHeight = fontSize * 1.28;
+    const startY = captionCanvas.height - 96 - (lines.length - 1) * lineHeight;
+
+    lines.forEach((line, index) => {
+      const y = startY + index * lineHeight;
+      captionCtx.lineWidth = 10;
+      captionCtx.strokeStyle = 'rgba(0,0,0,0.85)';
+      captionCtx.strokeText(line, captionCanvas.width / 2, y);
+      captionCtx.fillStyle = '#ffffff';
+      captionCtx.fillText(line, captionCanvas.width / 2, y);
+    });
+    captionTexture.needsUpdate = true;
+  };
+
+  const captionAt = (timeMs: number): string => {
+    for (const cue of story.captions) {
+      if (timeMs >= cue.atMs && timeMs < cue.atMs + cue.durationMs) return cue.text;
+    }
+    return '';
+  };
 
   let visemeOpen = 0;
   let visemeWide = 0;
@@ -283,6 +401,17 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
     renderer.setRenderTarget(null);
     renderer.clear();
     renderer.render(postScene, postCamera);
+
+    const caption = captionAt(timeMs);
+    if (caption !== lastCaption) {
+      lastCaption = caption;
+      drawCaption(caption);
+    }
+    if (caption && captionTexture) {
+      renderer.autoClear = false;
+      renderer.render(captionScene, captionCamera);
+      renderer.autoClear = true;
+    }
   }
 
   const gl = renderer.getContext();
@@ -335,6 +464,10 @@ export function createStageEngine(options: StageEngineOptions): StageFrameEngine
       for (const rigs of sceneActors) {
         for (const entry of rigs.actors.values()) entry.rig.dispose();
       }
+      crowdGeometry.dispose();
+      crowdMaterial.dispose();
+      for (const mesh of crowdMeshes) mesh.dispose();
+      captionTexture?.dispose();
       for (const stageSet of sets.values()) stageSet.dispose();
       renderer.dispose();
     },

@@ -232,9 +232,150 @@ function buildRooftop(): StageSet {
   };
 }
 
+
+/** A town square with a stopped clock tower — the establishing set for stories. */
+function buildTown(): StageSet {
+  const kit = createKit();
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x9fb2c9);
+  scene.fog = new THREE.Fog(0x9fb2c9, 22, 52);
+
+  addLights(scene, {
+    sky: 0xbcd2ee,
+    ground: 0x4a4038,
+    keyColor: 0xfff0d8,
+    keyIntensity: 2.3,
+    keyPosition: [6, 9, 6],
+    hemiIntensity: 1.05,
+  });
+
+  const cobble = kit.mat(0x6b6459, { rough: 0.95 });
+  const stone = kit.mat(0x8c8577, { rough: 0.9 });
+  const darkStone = kit.mat(0x5d574d, { rough: 0.92 });
+  const wood = kit.mat(0x6b4c33, { rough: 0.85 });
+  const cloth = kit.mat(0xb04a3c, { rough: 0.8 });
+  const clockFace = kit.mat(0xf4efe2, { rough: 0.5 });
+  const metal = kit.mat(0x4a4f58, { rough: 0.4, metalness: 0.6 });
+
+  kit.box(scene, [20, 0.2, 16], [0, -0.1, 0], cobble);
+
+  // Clock tower: the story's centrepiece.
+  kit.box(scene, [3.2, 12, 3.2], [0, 6, -7], stone);
+  kit.box(scene, [3.6, 0.5, 3.6], [0, 12.2, -7], darkStone);
+  kit.box(scene, [2.2, 2.2, 0.12], [0, 9.2, -5.34], clockFace);
+  kit.box(scene, [0.1, 1.0, 0.16], [0, 9.6, -5.3], metal);
+  kit.box(scene, [0.7, 0.1, 0.16], [0.3, 9.2, -5.3], metal);
+
+  // Buildings framing the square.
+  for (const [x, h, w] of [[-8.4, 7, 4.2], [8.4, 8.5, 4.2], [-8.6, 5.5, 3.6], [8.6, 6.4, 3.6]] as const) {
+    kit.box(scene, [w, h, 5], [x, h / 2, -3], darkStone);
+  }
+  // Windows.
+  for (let i = 0; i < 4; i += 1) {
+    kit.box(scene, [1.0, 1.3, 0.1], [-8.4, 3 + i * 1.4, -0.52], kit.mat(0xffd98a, { emissive: 0xffd98a }));
+    kit.box(scene, [1.0, 1.3, 0.1], [8.4, 2.6 + i * 1.5, -0.52], kit.mat(0xffd98a, { emissive: 0xffd98a }));
+  }
+
+  // Market stalls.
+  for (const x of [-4.4, 4.2]) {
+    kit.box(scene, [3.0, 0.16, 1.6], [x, 1.0, 2.4], wood);
+    kit.box(scene, [2.8, 0.05, 1.7], [x, 2.0, 2.4], cloth);
+    for (const dx of [-1.3, 1.3]) kit.box(scene, [0.14, 2.0, 0.14], [x + dx, 1.0, 2.4], wood);
+  }
+
+  // Lamp posts and a low fountain wall.
+  for (const x of [-5.6, 5.6]) {
+    kit.box(scene, [0.16, 3.2, 0.16], [x, 1.6, 0.6], metal);
+    kit.box(scene, [0.5, 0.4, 0.5], [x, 3.3, 0.6], kit.mat(0xffe6b0, { emissive: 0xffe6b0 }));
+  }
+  kit.box(scene, [3.0, 0.5, 3.0], [0, 0.25, 0.4], stone);
+  kit.box(scene, [2.4, 0.2, 2.4], [0, 0.55, 0.4], kit.mat(0x6f8fa8, { rough: 0.3 }));
+
+  return {
+    id: 'town',
+    name: 'Town square',
+    scene,
+    anchors: { center: [0, 0, 0.5], left: [-3.5, 0, 1.5], right: [3.5, 0, 1.5], back: [0, 0, -3] },
+    bounds: SET_BOUNDS.town,
+    dispose() {
+      for (const item of kit.disposables) item.dispose();
+    },
+  };
+}
+
+/** A cramped clockmaker's workshop: bench, shelves, hanging bulbs, clutter. */
+function buildWorkshop(): StageSet {
+  const kit = createKit();
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x241d18);
+  scene.fog = new THREE.Fog(0x241d18, 10, 22);
+
+  addLights(scene, {
+    sky: 0xffd9a8,
+    ground: 0x2a211a,
+    keyColor: 0xffc27a,
+    keyIntensity: 2.4,
+    keyPosition: [2.5, 5, 3],
+    hemiIntensity: 0.7,
+  });
+
+  const wallMat = kit.mat(0x3a2f26, { rough: 0.96 });
+  const wood = kit.mat(0x6a4a2e, { rough: 0.8 });
+  const floorMat = kit.mat(0x2e2620, { rough: 0.95 });
+  const metal = kit.mat(0x5a5f6a, { rough: 0.35, metalness: 0.65 });
+  const bulb = kit.mat(0xffe9b8, { emissive: 0xffe9b8 });
+  const clockMat = kit.mat(0xd8cfae, { rough: 0.6 });
+
+  kit.box(scene, [10, 0.2, 8], [0, -0.1, 0], floorMat);
+  kit.box(scene, [10, 3.4, 0.2], [0, 1.7, -4], wallMat);
+  kit.box(scene, [0.2, 3.4, 8], [-5, 1.7, 0], wallMat);
+  kit.box(scene, [0.2, 3.4, 8], [5, 1.7, 0], wallMat);
+  kit.box(scene, [10, 0.2, 8], [0, 3.4, 0], wallMat);
+
+  // Workbench.
+  kit.box(scene, [4.4, 0.14, 1.4], [0.4, 1.0, -1.6], wood);
+  for (const dx of [-1.9, 2.1]) {
+    kit.box(scene, [0.16, 1.0, 0.16], [0.4 + dx, 0.5, -1.6], wood);
+  }
+  // Tools on the bench.
+  kit.box(scene, [0.3, 0.12, 0.3], [1.5, 1.12, -1.5], metal);
+  kit.box(scene, [0.5, 0.08, 0.2], [-0.6, 1.1, -1.6], metal);
+
+  // Shelf of clocks: literally the story's subject.
+  kit.box(scene, [7.2, 0.1, 0.5], [-0.6, 2.2, -3.7], wood);
+  for (let i = 0; i < 9; i += 1) {
+    kit.box(scene, [0.36, 0.36, 0.12], [-3.4 + i * 0.78, 2.46, -3.66], clockMat);
+    kit.box(scene, [0.04, 0.14, 0.05], [-3.4 + i * 0.78, 2.48, -3.58], metal);
+  }
+
+  // Hanging bulbs and cable.
+  for (const x of [-2.6, 0.4, 3.0]) {
+    kit.box(scene, [0.03, 0.8, 0.03], [x, 3.0, -0.8], metal);
+    kit.box(scene, [0.22, 0.22, 0.22], [x, 2.5, -0.8], bulb);
+  }
+
+  // Stools and a barrel.
+  kit.box(scene, [0.7, 0.1, 0.7], [-2.2, 0.55, 0.6], wood);
+  kit.box(scene, [0.12, 0.55, 0.12], [-2.2, 0.27, 0.6], wood);
+  kit.box(scene, [1.0, 1.2, 1.0], [3.4, 0.6, 1.6], wood);
+
+  return {
+    id: 'workshop',
+    name: "Clockmaker's workshop",
+    scene,
+    anchors: { center: [0.4, 0, -0.4], left: [-2.4, 0, 0.6], right: [3.0, 0, 0.4], back: [0, 0, -2.4] },
+    bounds: SET_BOUNDS.workshop,
+    dispose() {
+      for (const item of kit.disposables) item.dispose();
+    },
+  };
+}
+
 const SET_BUILDERS: Record<SetId, () => StageSet> = {
   corridor: buildCorridor,
   rooftop: buildRooftop,
+  town: buildTown,
+  workshop: buildWorkshop,
 };
 
 export function buildSet(id: SetId): StageSet {

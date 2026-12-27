@@ -1,5 +1,6 @@
 import { muxToMp4 } from './mux';
 import { createStageEngine, type StageFrameEngine } from '../engine/stageEngine';
+import { getStory } from '../stage/stories';
 import { ChunkStore } from './chunkStore';
 import type {
   AudioPayload,
@@ -207,7 +208,9 @@ async function runRender(
   }
 
   const canvas = new OffscreenCanvas(spec.width, spec.height);
+  const story = getStory(spec.storyId ?? 'clocks');
   const engine: StageFrameEngine = createStageEngine({
+    story,
     canvas,
     width: spec.width,
     height: spec.height,

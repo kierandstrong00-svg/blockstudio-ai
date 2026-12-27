@@ -60,6 +60,63 @@ const clipsModule = CLIPS ? { CLIPS } : await import(join(outDir, 'clips.mjs'));
 const clipCount = Object.keys(clipsModule.CLIPS).length;
 check('animation library has at least eight clips', clipCount >= 8, `${clipCount} clips`);
 
+// --------------------------------------------------------- compiled stories
+// The compiler is what turns written lines into scenes, shots, cues and
+// captions. Every story on the shelf is compiled at import time, so this tests
+// the real output the engine will render.
+const storiesEntry = join(outDir, 'stories.mjs');
+execFileSync(
+  'npx',
+  ['esbuild', 'src/stage/stories.ts', '--bundle', '--format=esm', '--platform=neutral', `--outfile=${storiesEntry}`],
+  { stdio: 'pipe' },
+);
+const { STORIES, STORY_OPTIONS } = await import(storiesEntry);
+const storyIds = Object.keys(STORIES);
+
+check('story shelf offers at least three stories', storyIds.length >= 3, storyIds.join(', '));
+
+const pacingReport = [];
+for (const [id, story] of Object.entries(STORIES)) {
+  const validation = validateStory(story);
+  check(`story "${id}" is structurally valid`, validation.ok, validation.problems.slice(0, 3).join(' | ') || 'ok');
+
+  const durationSec = story.durationMs / 1000;
+  const shotCount = story.scenes.reduce((total, scene) => total + scene.shots.length, 0);
+  const shotsPerMinute = shotCount / (durationSec / 60);
+  const cameras = new Set(story.scenes.flatMap((scene) => scene.shots.map((shot) => shot.camera)));
+  const sets = new Set(story.scenes.map((scene) => scene.setId));
+  const crowd = story.scenes.reduce((max, scene) => Math.max(max, scene.crowd ?? 0), 0);
+  pacingReport.push(`${id}: ${durationSec.toFixed(0)}s/${shotCount}shots/${cameras.size}cams/${sets.size}sets/crowd ${crowd}`);
+
+  check(`story "${id}" has a plausible length`, durationSec >= 20 && durationSec <= 240, `${durationSec.toFixed(1)} s`);
+  check(`story "${id}" cuts at roughly 2 s per shot`, shotsPerMinute >= 18 && shotsPerMinute <= 45, `${shotsPerMinute.toFixed(0)} shots/min`);
+  check(`story "${id}" uses at least 4 camera presets`, cameras.size >= 4, [...cameras].join(', '));
+
+  if (story.captions.length > 0) {
+    const insideStory = story.captions.every((cue) => cue.atMs >= 0 && cue.atMs + cue.durationMs <= story.durationMs + 1);
+    check(`story "${id}" captions stay inside the story`, insideStory, `${story.captions.length} cues`);
+    let maxGap = 0;
+    for (let i = 1; i < story.captions.length; i += 1) {
+      const previousEnd = story.captions[i - 1].atMs + story.captions[i - 1].durationMs;
+      maxGap = Math.max(maxGap, story.captions[i].atMs - previousEnd);
+    }
+    check(`story "${id}" captions are contiguous`, maxGap >= 0 && maxGap <= 400, `max gap ${maxGap} ms`);
+  }
+}
+
+const crowds = Object.values(STORIES).filter((story) => story.scenes.some((scene) => (scene.crowd ?? 0) > 0));
+check('at least one story uses a crowd', crowds.length >= 1, `${crowds.length} stories`);
+
+// A compiled story must remain renderable: sample it like the demo.
+const compiled = STORIES[storyIds.find((id) => id !== 'showcase') ?? storyIds[0]];
+let compiledProblems = 0;
+for (let t = 0; t <= compiled.durationMs; t += 1000 / compiled.fps) {
+  const state = evaluateStory(compiled, t);
+  if (!Number.isFinite(state.primary.camera.position[0])) compiledProblems += 1;
+  if (state.primary.actors.some((actor) => !Number.isFinite(actor.position[0]))) compiledProblems += 1;
+}
+check('a compiled story evaluates cleanly at every frame', compiledProblems === 0, `${compiledProblems} problems`);
+
 // ------------------------------------------------------------------ sampling
 const FPS = DEMO_STORY.fps;
 const stepMs = 1000 / FPS;
@@ -236,5 +293,6 @@ for (const entry of checks) {
   if (!entry.pass) process.exitCode = 1;
   console.log(`${entry.pass ? 'PASS' : 'FAIL'}  ${entry.name}${entry.detail ? `  [${entry.detail}]` : ''}`);
 }
+console.log(`\npacing: ${pacingReport.join(' | ')}`);
 const failed = checks.filter((entry) => !entry.pass).length;
 console.log(`\n${checks.length - failed}/${checks.length} checks passed`);

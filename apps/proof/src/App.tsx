@@ -15,7 +15,7 @@ import {
 import { collectCapabilities, type CapabilityReport } from './lib/capabilities';
 import { synthesizeNarration, visemeAt, type NarrationResult } from './tts/headtts';
 import { runTtsDiagnostic, type DiagnosticStage } from './tts/diagnose';
-import { DEMO_STORY } from './stage/story';
+import { getStory, STORY_OPTIONS } from './stage/stories';
 import { validateStory } from './stage/director';
 
 type Phase = 'idle' | 'running' | 'paused' | 'done' | 'error';
@@ -42,6 +42,7 @@ export default function App() {
   const [probeError, setProbeError] = useState<string | null>(null);
 
   const [durationSec, setDurationSec] = useState(30);
+  const [storyId, setStoryId] = useState('clocks');
   const [postFx, setPostFx] = useState(true);
   const [phase, setPhase] = useState<Phase>('idle');
   const [progress, setProgress] = useState<{
@@ -107,7 +108,8 @@ export default function App() {
       const aac = report.audioCodecs.find((codec) => codec.codec === 'mp4a.40.2' && codec.supported);
       // With narration the clip length follows the speech; otherwise the video and
       // the audio would drift apart at the tail of the take.
-      const seconds = narr ? narr.durationMs / 1000 : durationSec;
+      const story = getStory(storyId);
+      const seconds = narr ? narr.durationMs / 1000 : Math.min(durationSec, story.durationMs / 1000);
       const frames = Math.max(1, Math.round(seconds * 30));
       return {
         jobId,
@@ -130,12 +132,13 @@ export default function App() {
               codec: aac.codec,
             }
           : null,
+        storyId,
         visemes: narr
           ? narr.visemeFrames.map((frame) => ({ t: frame.timeMs, open: frame.open, wide: frame.wide }))
           : null,
       };
     },
-    [durationSec, postFx, report],
+    [durationSec, postFx, report, storyId],
   );
 
   const startRun = useCallback(
@@ -383,13 +386,17 @@ export default function App() {
         viewport: { width: window.innerWidth, height: window.innerHeight },
       },
       story: (() => {
-        const validation = validateStory(DEMO_STORY);
+        const rendered = getStory(storyId);
+        const validation = validateStory(rendered);
         return {
-          id: DEMO_STORY.id,
-          title: DEMO_STORY.title,
-          durationMs: DEMO_STORY.durationMs,
-          fps: DEMO_STORY.fps,
-          scenes: DEMO_STORY.scenes.map((scene) => ({
+          id: rendered.id,
+          title: rendered.title,
+          durationMs: rendered.durationMs,
+          fps: rendered.fps,
+          captions: rendered.captions.length,
+          sets: [...new Set(rendered.scenes.map((scene) => scene.setId))],
+          crowd: rendered.scenes.reduce((max, scene) => Math.max(max, scene.crowd ?? 0), 0),
+          scenes: rendered.scenes.map((scene) => ({
             id: scene.id,
             set: scene.setId,
             startMs: scene.startMs,
@@ -558,8 +565,9 @@ export default function App() {
           : 'not checked'
       } - narration in export: ${narrInExport && narration ? 'YES' : 'no'}`,
     );
+    const renderedStory = getStory(storyId);
     lines.push(
-      `  1d. Story: ${DEMO_STORY.title} · ${DEMO_STORY.durationMs / 1000}s · ${DEMO_STORY.scenes.length} scenes · ${DEMO_STORY.scenes.reduce((n, sc) => n + sc.shots.length, 0)} shots · sets: ${[...new Set(DEMO_STORY.scenes.map((sc) => sc.setId))].join('/')}`,
+      `  1d. Story: ${renderedStory.title} · ${(renderedStory.durationMs / 1000).toFixed(1)}s · ${renderedStory.scenes.length} scenes · ${renderedStory.scenes.reduce((total, scene) => total + scene.shots.length, 0)} shots · ${renderedStory.captions.length} captions · sets: ${[...new Set(renderedStory.scenes.map((scene) => scene.setId))].join('/')}`,
     );
     lines.push(`  6. Browser report: included below / in the JSON`);
     lines.push('');
@@ -638,7 +646,7 @@ export default function App() {
           Live preview
           <span className="badge">9:16 · 240×427</span>
         </h2>
-        <PreviewCanvas open={activeViseme?.open ?? 0} wide={activeViseme?.wide ?? 0} />
+        <PreviewCanvas open={activeViseme?.open ?? 0} wide={activeViseme?.wide ?? 0}  storyId={storyId} />
         <p className="note">The same engine module used for export, running on the UI thread at reduced size.</p>
       </section>
 
@@ -651,6 +659,23 @@ export default function App() {
         </h2>
 
         <div className="field">
+          <span className="k">Story</span>
+          <span className="v">
+            <select
+              value={storyId}
+              onChange={(event) => setStoryId(event.target.value)}
+              disabled={phase === 'running'}
+              style={{ minWidth: 180 }}
+            >
+              {STORY_OPTIONS.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </span>
+        </div>
+        <div className="row">
           <span className="k">Clip length</span>
           <span className="v">
             <select

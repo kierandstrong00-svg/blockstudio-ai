@@ -43,7 +43,7 @@ export interface CharacterSpec {
   hair: 'short' | 'bob' | 'spikes' | 'cap' | 'none';
 }
 
-export type SetId = 'corridor' | 'rooftop';
+export type SetId = 'corridor' | 'rooftop' | 'town' | 'workshop';
 
 export type CameraPresetId = 'wide' | 'medium' | 'closeup' | 'overShoulder' | 'lowAngle' | 'orbit';
 
@@ -100,8 +100,17 @@ export interface SceneDef {
   durationMs: number;
   /** Transition used to enter this scene. Ignored for the first scene. */
   transition: { kind: TransitionKind; ms: number };
+  /** Background figures for this scene; instanced, no rig. */
+  crowd?: number;
   actors: ActorDef[];
   shots: ShotDef[];
+}
+
+/** One burned-in caption. Timed from narration when available, else estimated. */
+export interface CaptionCue {
+  atMs: number;
+  durationMs: number;
+  text: string;
 }
 
 export interface Story {
@@ -112,6 +121,44 @@ export interface Story {
   scenes: SceneDef[];
   /** Milliseconds of fade-to-black at the very end. */
   outroMs: number;
+  /** Word-timed captions, burned into the picture. */
+  captions: CaptionCue[];
+}
+
+/**
+ * Authored form of a story: one line of narration per beat.
+ *
+ * This is the writing format. It is deliberately small — a story is a list of
+ * sentences with a set, a cast and an action — because that is what makes it
+ * possible to produce many different videos rather than hand-building one.
+ * `compileStory()` expands it into scenes, shots, cues and captions.
+ */
+export interface ScriptLine {
+  /** The narration line, also used as the caption text. */
+  text: string;
+  /** Where this beat happens. */
+  set: SetId;
+  /**
+   * Characters on screen for this beat, most important first. The first is the
+   * one the camera favours.
+   */
+  cast: string[];
+  /** Animation clip the lead character plays. Defaults to idle/talk alternation. */
+  action?: string;
+  /** Override the generated camera choice. */
+  camera?: CameraPresetId;
+  /** Background figures, 0-48. */
+  crowd?: number;
+  /** Force a line duration in seconds; otherwise derived from word count. */
+  seconds?: number;
+}
+
+export interface StoryScript {
+  id: string;
+  title: string;
+  lines: ScriptLine[];
+  /** Words per minute used to estimate beat lengths when narration is absent. */
+  wpm?: number;
 }
 
 /** What the engine needs to draw one frame. Produced only by the director. */
