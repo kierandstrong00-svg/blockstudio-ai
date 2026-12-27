@@ -1,0 +1,64 @@
+# Deploys the M1 harness to GitHub Pages.
+#
+# Requires, once, in the repository: Settings -> Pages -> Source = "GitHub Actions".
+# On a GitHub Free account the repository must also be public for Pages to be
+# available at all.
+#
+# The site is a GitHub *project* site, served from /blockstudio-ai/, so the build
+# uses --base=/blockstudio-ai/ rather than the default '/'. Without that, every
+# absolute asset URL would 404.
+name: Deploy M1 harness to Pages
+
+on:
+  push:
+    branches: [arena/fe274760-blockstudio-ai]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/proof/package-lock.json
+      - name: Install
+        working-directory: apps/proof
+        run: npm ci --no-audit --no-fund
+      - name: Build (project-site base path)
+        working-directory: apps/proof
+        run: npm run build:pages
+      - name: Verify the artefact is complete
+        working-directory: apps/proof
+        run: |
+          test -f dist/index.html
+          test -f dist/assets/index-*.js
+          test -f dist/headtts/modules/worker-tts.mjs
+          test -f dist/headtts/dictionaries/en-us.txt
+          grep -q '/blockstudio-ai/assets/' dist/index.html
+          echo "artefact OK: $(find dist -type f | wc -l) files"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: apps/proof/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

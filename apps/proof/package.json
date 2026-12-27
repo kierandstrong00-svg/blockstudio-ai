@@ -10,7 +10,8 @@
     "build": "node scripts/sync-headtts.mjs && vite build",
     "preview": "vite preview --host 0.0.0.0 --port 4173",
     "typecheck": "tsc --noEmit",
-    "verify:mux": "node scripts/verify-mux.mjs"
+    "verify:mux": "node scripts/verify-mux.mjs",
+    "build:pages": "node scripts/sync-headtts.mjs && vite build --base=/blockstudio-ai/"
   },
   "dependencies": {
     "@met4citizen/headtts": "^2.0.0",
