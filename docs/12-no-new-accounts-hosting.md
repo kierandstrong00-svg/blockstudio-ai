@@ -123,12 +123,35 @@ automatically — no further taps. The site appears at the project-site prefix:
 
     https://kierandstrong00-svg.github.io/blockstudio-ai/
 
-I will not call that address live until I have checked it from outside the sandbox
-(HTML title, both `assets/` files, both workers, all seven `headtts/modules/*.mjs`
-with `text/javascript`, both dictionaries, valid HTTPS). Until that check passes it
-is an expected address, not a working one — and the sandbox's egress allowlist means
-my ability to verify GitHub-hosted URLs is the one form of external checking
-available to me here.
+I will not call that address live until it has been checked. That check cannot be
+mine: this sandbox's egress is allowlisted and `*.github.io` is not on it — a
+direct connection fails at the TLS handshake (`SSL_ERROR_SYSCALL`, `http=000`,
+resolving to `185.199.109.153`). So rather than assert the site works, the deployment
+asserts its own correctness.
+
+A third job, `verify`, runs after `deploy` and fails the workflow unless the live
+site satisfies every item on the hand-over checklist:
+
+- `200` for the document, all eight `headtts/modules/*.mjs`, both dictionaries
+  (`en-us`, `fi`) and `headtts/LICENSE`;
+- `200` for the hashed JS and CSS bundles, discovered by parsing the deployed HTML
+  rather than hard-coding filenames;
+- the document title is the M1 harness;
+- **content types**: `javascript` for the bundle and every module, `css` for the
+  stylesheet, `text/plain` for the dictionary. A module served as `text/plain` or
+  `application/octet-stream` is a total, silent failure on a phone — the shell would
+  load and then be unable to start its workers — so this is the check that matters
+  most, and it is the one a screenshot cannot prove.
+
+The script was dry-run before being trusted: executed against a local server serving
+the same artefact under a `/blockstudio-ai/` prefix, it returned 200 for all twelve
+paths and passed every content-type assertion. Both the YAML and every `run` block
+were parsed and syntax-checked (`bash -n`) rather than assumed correct.
+
+This is weaker than a human looking at a phone in one respect — it cannot know that
+the renderer draws correctly — and stronger in another: it proves the *deployment* is
+sound independently of my network. What it cannot replace is the M1 device test
+itself, which remains unrun and remains the gate.
 
 ## Blast radius of everything added
 
