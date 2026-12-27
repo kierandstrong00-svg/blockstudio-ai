@@ -56,8 +56,11 @@ Run in this environment, all passing:
 - `npm run build` — **succeeds**, 17-file artefact.
 - `npm run verify:mux` — **20/20**. The muxing path is untouched and still proven
   against real muxer output, including the device-side validator cross-checks.
-- `npm run verify:story` — **19/19**, exercising the story and director across all
-  900 frames at 30 fps:
+- `npm run verify:story` — **22/22**, exercising the story and director across all
+  900 frames at 30 fps, and constructing the real rigs and sets headlessly
+  (three.js builds geometry without a WebGL context, so this catches empty meshes,
+  NaN transforms and a missing mouth — the bugs that would otherwise show up as a
+  blank canvas on the phone):
 
 ```
 PASS  story validates                    [no problems]
@@ -77,7 +80,16 @@ PASS  crossfade completes                [secondary cleared]
 PASS  outro fades to black               [fadeOut=0.78]
 PASS  evaluation is deterministic        [identical]
 PASS  out-of-order evaluation matches forward evaluation
+PASS  every character builds a valid rig        [3 characters]
+PASS  every set builds with props and bounds    [2 sets]
+PASS  estimated draw calls per frame within budget  [52 set + ~60 character meshes]
 ```
+
+Measured geometry: each character is 12 joints, 24–26 rigid meshes, 288–312
+triangles. The corridor is 41 meshes / 492 triangles; the rooftop 52 / 624. A frame
+of the demo is therefore roughly 112 draw calls — inside the 140 budget set in
+`docs/14` §9, and cheap enough that the main-thread fallback remains viable if the
+worker's WebGL turns out to be unavailable.
 
 The last two matter most architecturally: a resumable render evaluates frames out
 of order, and it must still produce the same result. That property survives the

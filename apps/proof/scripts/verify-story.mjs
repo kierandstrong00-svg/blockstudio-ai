@@ -157,6 +157,80 @@ const reversed = [];
 for (let f = 109; f >= 100; f -= 1) reversed.unshift(JSON.stringify(evaluateStory(DEMO_STORY, (f * 1000) / FPS)));
 check('out-of-order evaluation matches forward evaluation', forward.join() === reversed.join());
 
+// ------------------------------------------------- geometry construction (no GPU)
+// three.js builds geometry without a WebGL context, so the rigs and sets can be
+// constructed here. This catches the class of bug that would otherwise appear as
+// a blank canvas on the phone: NaN transforms, empty meshes, a missing mouth.
+const geomDir = mkdtempSync(join(tmpdir(), 'story-geom-'));
+execFileSync(
+  'npx',
+  [
+    'esbuild',
+    'src/stage/rig.ts',
+    'src/stage/sets.ts',
+    'src/stage/catalog.ts',
+    '--bundle',
+    '--format=esm',
+    '--platform=node',
+    `--outdir=${geomDir}`,
+    '--out-extension:.js=.mjs',
+  ],
+  { stdio: 'pipe' },
+);
+const { buildRig } = await import(join(geomDir, 'rig.mjs'));
+const { buildSet } = await import(join(geomDir, 'sets.mjs'));
+const { CHARACTERS, SET_IDS } = await import(join(geomDir, 'catalog.mjs'));
+
+let characterProblems = [];
+for (const spec of Object.values(CHARACTERS)) {
+  const rig = buildRig(spec);
+  let meshes = 0;
+  let tris = 0;
+  let nan = 0;
+  rig.root.traverse((object) => {
+    if (!object.isMesh) return;
+    meshes += 1;
+    const geometry = object.geometry;
+    tris += (geometry.index ? geometry.index.count : geometry.attributes.position.count) / 3;
+    geometry.computeBoundingBox();
+    const box = geometry.boundingBox;
+    if (!box || [box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z].some((v) => !Number.isFinite(v))) {
+      nan += 1;
+    }
+  });
+  const joints = Object.keys(rig.joints).length;
+  if (joints !== 12) characterProblems.push(`${spec.id}: ${joints} joints`);
+  if (meshes < 20) characterProblems.push(`${spec.id}: only ${meshes} meshes`);
+  if (nan > 0) characterProblems.push(`${spec.id}: ${nan} NaN bounds`);
+  if (!rig.mouth) characterProblems.push(`${spec.id}: no mouth (lip-sync impossible)`);
+  if (rig.eyes.length < 2) characterProblems.push(`${spec.id}: ${rig.eyes.length} eyes`);
+  if (Math.round(tris) > 600) characterProblems.push(`${spec.id}: ${Math.round(tris)} tris exceeds budget`);
+  rig.dispose();
+}
+check('every character builds a valid rig', characterProblems.length === 0, characterProblems.join('; ') || `${Object.keys(CHARACTERS).length} characters`);
+
+let setProblems = [];
+let worstMeshes = 0;
+for (const id of SET_IDS) {
+  const stageSet = buildSet(id);
+  let meshes = 0;
+  stageSet.scene.traverse((object) => {
+    if (object.isMesh) meshes += 1;
+  });
+  worstMeshes = Math.max(worstMeshes, meshes);
+  if (meshes < 30) setProblems.push(`${id}: only ${meshes} meshes`);
+  if (!stageSet.bounds) setProblems.push(`${id}: no bounds`);
+  stageSet.dispose();
+}
+check('every set builds with props and bounds', setProblems.length === 0, setProblems.join('; ') || `${SET_IDS.length} sets`);
+
+// One set plus two characters must fit the draw-call budget from docs/14 §9.
+check(
+  'estimated draw calls per frame within budget',
+  worstMeshes + 60 <= 140,
+  `${worstMeshes} set + ~60 character meshes`,
+);
+
 // --------------------------------------------------------------------- report
 for (const entry of checks) {
   if (!entry.pass) process.exitCode = 1;
