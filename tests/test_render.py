@@ -250,9 +250,11 @@ def test_bundled_ffmpeg_requires_runnable_binary(tmp_path):
         return r.stdout.strip()
 
     fake.chmod(0o644)  # present but NOT executable -> must fall back
-    assert not resolved_ffmpeg().endswith("bin/ffmpeg")
+    # Compare resolved paths, not suffixes: "/usr/bin/ffmpeg" also ends with
+    # "bin/ffmpeg", so a suffix check false-fails on system ffmpeg installs.
+    assert Path(resolved_ffmpeg()).resolve() != fake.resolve()
     fake.chmod(0o755)  # executable and runnable (-version exits 0) -> preferred
-    assert resolved_ffmpeg().endswith("bin/ffmpeg")
+    assert Path(resolved_ffmpeg()).resolve() == fake.resolve()
 
 
 def test_preflight_fails_fast_without_ffmpeg(monkeypatch):
