@@ -344,48 +344,121 @@ export default function App() {
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   }, [buildReportObject]);
 
-  const copySummary = useCallback(async () => {
-    const lines: string[] = ['BLOCKSTUDIO M1 — DEVICE PROOF'];
-    lines.push(`Browser: ${report?.browserGuess ?? '?'} — ${navigator.userAgent}`);
-    lines.push(`Verdict: ${report?.verdict ?? '?'} — ${report?.verdictDetail ?? ''}`);
-    lines.push(`Codecs: video ${report?.bestVideoCodec?.codec ?? 'none'} / audio ${report?.bestAudioCodec?.codec ?? 'none'}`);
-    lines.push(`GPU: ${rendererInfo?.renderer ?? report?.worker.renderer ?? 'unknown'}`);
+  /**
+   * A single, always-visible text artefact. Clipboard and Share both fail on
+   * some Android configurations, so the summary is also rendered into a
+   * selectable textarea — the user can always long-press and copy it.
+   */
+  const summaryText = useMemo(() => {
+    const lines: string[] = [];
+    lines.push('BLOCKSTUDIO — M1 DEVICE PROOF');
+    lines.push(`Generated: ${new Date().toISOString()}`);
+    lines.push('');
+    lines.push('DEVICE');
+    lines.push(`  Browser: ${report?.browserGuess ?? '?'} (${report?.verdict ?? '?'})`);
+    lines.push(`  UA: ${navigator.userAgent}`);
+    lines.push(
+      `  Screen: ${window.screen.width}x${window.screen.height} @${window.devicePixelRatio}x · viewport ${window.innerWidth}x${window.innerHeight}`,
+    );
+    lines.push(`  GPU: ${rendererInfo?.renderer ?? report?.worker.renderer ?? 'unknown'}`);
+    lines.push(
+      `  Cores: ${report?.hardwareConcurrency ?? '?'} · device memory: ${report?.deviceMemoryGb ?? '?'} GB · webgl2-in-worker: ${report?.worker.webgl2 ? 'yes' : 'no'}`,
+    );
+    lines.push(
+      `  Codecs: video ${report?.bestVideoCodec?.codec ?? 'none'} · audio ${report?.bestAudioCodec?.codec ?? 'none'} · mediaRecorder fallbacks ${report?.mediaRecorderMimeTypes.length ?? 0}`,
+    );
+    lines.push('');
+    lines.push('M1 GATE');
+    lines.push(
+      `  1. Real 720p MP4: ${result ? `YES — ${formatBytes(result.bytes)}, ${result.videoCodec}${result.audioIncluded ? ` + ${result.audioCodec}` : ' (silent)'}` : 'NOT RUN'}`,
+    );
+    lines.push(
+      `  2. Played on device: ${playedOnDevice === null ? 'NOT ANSWERED' : playedOnDevice ? 'YES' : 'NO'}${playbackNote ? ` — "${playbackNote}"` : ''}`,
+    );
     if (result) {
       lines.push(
-        `Render: ${result.width}x${result.height} @${result.fps}fps, ${result.totalFrames} frames, ${formatBytes(result.bytes)}`,
+        `  3. Speed: ${result.msPerFrame.toFixed(1)} ms/frame total (render ${result.msPerFrameRenderOnly.toFixed(1)} + encode ${(result.encodeMs / result.totalFrames).toFixed(1)}), mux ${(result.muxMs / 1000).toFixed(2)} s`,
       );
       lines.push(
-        `Timing: ${result.msPerFrame.toFixed(1)} ms/frame total (render ${result.msPerFrameRenderOnly.toFixed(1)} + encode ${(result.encodeMs / result.totalFrames).toFixed(1)}), mux ${result.muxMs.toFixed(0)} ms`,
+        `     ${result.totalFrames} frames, first ${result.firstFrameMs.toFixed(0)} ms, last ${result.lastFrameMs.toFixed(0)} ms`,
       );
-      lines.push(`First frame ${result.firstFrameMs.toFixed(0)} ms, last frame ${result.lastFrameMs.toFixed(0)} ms`);
-      lines.push(`Projected 90 s (2700 frames): ${((result.msPerFrame * 2700) / 1000).toFixed(1)} s`);
-      lines.push(`Audio in file: ${result.audioIncluded ? result.audioCodec : 'none'}`);
+      lines.push(`     projected 90 s (2700 frames): ${((result.msPerFrame * 2700) / 1000).toFixed(1)} s`);
     } else {
-      lines.push('Render: not completed');
+      lines.push('  3. Speed: NOT MEASURED');
     }
-    if (interruption) {
-      lines.push(`Interruption: checkpoint ${interruption.killedAt}, resumed from ${interruption.resumedFrom}, completed=${interruption.ok}`);
+    lines.push(
+      `  4. Interruption: ${
+        interruption
+          ? `checkpoint ${interruption.killedAt}, resumed from ${interruption.resumedFrom}, completed=${interruption.ok}`
+          : 'NOT RUN'
+      }`,
+    );
+    if (result && result.resumedFrom > 0) {
+      lines.push(`     final file came from a resumed render (started at frame ${result.resumedFrom})`);
     }
+    lines.push(
+      `  5. HeadTTS visemes: ${
+        narration
+          ? `${narration.visemeFrames.length} visemes, timestamps valid=${narration.visemesValid}, ${Math.round(narration.durationMs)} ms audio, synth ${Math.round(narration.synthMs)} ms, model connect ${Math.round(narration.modelConnectMs)} ms`
+          : narrError
+            ? `FAILED — ${narrError}`
+            : 'NOT RUN'
+      }`,
+    );
     if (narration) {
-      lines.push(
-        `Narration: ${narration.visemeFrames.length} visemes valid=${narration.visemesValid}, ${Math.round(narration.durationMs)} ms audio, synth ${Math.round(narration.synthMs)} ms, model connect ${Math.round(narration.modelConnectMs)} ms`,
-      );
-      const sample = narration.visemeFrames.slice(0, 8).map((f) => `${f.viseme}@${Math.round(f.timeMs)}ms`).join(' ');
-      lines.push(`Viseme sample: ${sample}`);
-      lines.push(`Words: ${narration.words.slice(0, 8).map((w) => `${w.word}@${Math.round(w.timeMs)}`).join(' ')}`);
+      lines.push(`     sample: ${narration.visemeFrames.slice(0, 8).map((f) => `${f.viseme}@${Math.round(f.timeMs)}ms`).join(' ')}`);
+      lines.push(`     words: ${narration.words.slice(0, 8).map((w) => `${w.word}@${Math.round(w.timeMs)}`).join(' ')}`);
     }
-    lines.push(`Played on device: ${playedOnDevice === null ? 'not answered' : playedOnDevice ? 'yes' : 'no'} ${playbackNote}`);
+    lines.push(`  6. Browser report: included below / in the JSON`);
+    lines.push('');
+    if (checkpoints.length) lines.push(`Checkpoints reached: ${checkpoints.join(', ')}`);
     if (notes) lines.push(`Notes: ${notes}`);
-    const text = lines.join('\n');
-    try {
-      await navigator.clipboard.writeText(text);
-      pushLog('summary copied to clipboard');
-    } catch {
-      window.prompt('Copy this summary', text);
-    }
-  }, [interruption, logs, narration, notes, playedOnDevice, playbackNote, pushLog, rendererInfo, report, result]);
+    lines.push('');
+    lines.push('RAW');
+    lines.push(`  ${JSON.stringify({ verdict: report?.verdict, worker: report?.worker, videoCodecs: report?.videoCodecs, audioCodecs: report?.audioCodecs, storage: report?.storage })}`);
+    return lines.join('\n');
+  }, [
+    checkpoints,
+    interruption,
+    narrError,
+    narration,
+    notes,
+    playedOnDevice,
+    playbackNote,
+    rendererInfo,
+    report,
+    result,
+  ]);
 
-  const [copied, setCopied] = useState(false);
+  const shareSummary = useCallback(async () => {
+    const nav = navigator as Navigator & { share?: (data: ShareData) => Promise<void> };
+    if (nav.share) {
+      try {
+        await nav.share({ title: 'BLOCKSTUDIO M1 device proof', text: summaryText });
+        return;
+      } catch {
+        /* user cancelled or share refused — fall through to copy */
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(summaryText);
+      setExportStatus('Copied to clipboard');
+    } catch {
+      setExportStatus('Copy failed — select the text box below and copy manually');
+    }
+  }, [summaryText]);
+
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+
+  const downloadSummary = useCallback(() => {
+    const blob = new Blob([summaryText], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `blockstudio-m1-summary-${Date.now()}.txt`;
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  }, [summaryText]);
 
   return (
     <main>
@@ -651,19 +724,22 @@ export default function App() {
           onChange={(event) => setNotes(event.target.value)}
         />
         <div className="row" style={{ marginTop: 10 }}>
-          <button className="primary" onClick={downloadReport}>
-            Download report JSON
+          <button className="primary" onClick={() => void shareSummary()}>
+            Share / copy summary
           </button>
-          <button
-            onClick={() => {
-              void copySummary();
-              setCopied(true);
-              setTimeout(() => setCopied(false), 2000);
-            }}
-          >
-            {copied ? 'Copied' : 'Copy text summary'}
-          </button>
+          <button onClick={downloadReport}>Download JSON</button>
+          <button onClick={downloadSummary}>Save summary .txt</button>
         </div>
+        {exportStatus && <p className="note">{exportStatus}</p>}
+        <p className="note" style={{ marginTop: 10, marginBottom: 4 }}>
+          If sharing fails, select everything in this box and copy it:
+        </p>
+        <textarea
+          readOnly
+          value={summaryText}
+          onFocus={(event) => event.currentTarget.select()}
+          style={{ minHeight: 220, fontFamily: 'var(--mono)', fontSize: '0.68rem' }}
+        />
       </section>
 
       <p className="note" style={{ paddingBottom: 20 }}>
