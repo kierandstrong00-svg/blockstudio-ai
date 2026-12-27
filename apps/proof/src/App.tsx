@@ -1,0 +1,751 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CapabilityPanel } from './ui/CapabilityPanel';
+import { PreviewCanvas } from './ui/PreviewCanvas';
+import { renderAmbientBed } from './audio/procedural';
+import { CancelledError, RenderClient, readResumeState } from './render/renderClient';
+import type { JobSpec, RenderResult } from './render/protocol';
+import { collectCapabilities, type CapabilityReport } from './lib/capabilities';
+import { synthesizeNarration, visemeAt, type NarrationResult } from './tts/headtts';
+
+type Phase = 'idle' | 'running' | 'paused' | 'done' | 'error';
+
+const TARGET_WIDTH = 720;
+const TARGET_HEIGHT = 1280;
+const TARGET_BITRATE = 3_000_000;
+const KEYFRAME_INTERVAL = 30;
+const CHECKPOINT_INTERVAL = 30;
+
+function formatBytes(bytes: number): string {
+  if (!bytes) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / 1024 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+}
+
+function formatSeconds(ms: number): string {
+  return `${(ms / 1000).toFixed(2)} s`;
+}
+
+export default function App() {
+  const [report, setReport] = useState<CapabilityReport | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
+
+  const [durationSec, setDurationSec] = useState(5);
+  const [postFx, setPostFx] = useState(true);
+  const [phase, setPhase] = useState<Phase>('idle');
+  const [progress, setProgress] = useState<{
+    frame: number;
+    total: number;
+    msPerFrame: number;
+    elapsedMs: number;
+    checkpointedFrame: number;
+  } | null>(null);
+  const [result, setResult] = useState<RenderResult | null>(null);
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [logs, setLogs] = useState<string[]>([]);
+  const [checkpoints, setCheckpoints] = useState<number[]>([]);
+  const [rendererInfo, setRendererInfo] = useState<{ renderer: string; drawCalls: number; triangles: number } | null>(null);
+  const [resumePoint, setResumePoint] = useState<{ jobId: string; frame: number } | null>(null);
+  const [interruption, setInterruption] = useState<{ killedAt: number; resumedFrom: number; ok: boolean } | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
+  const [playedOnDevice, setPlayedOnDevice] = useState<boolean | null>(null);
+  const [playbackNote, setPlaybackNote] = useState('');
+  const [notes, setNotes] = useState('');
+
+  const [narrText, setNarrText] = useState('The brass door was locked, so she knocked twice and waited.');
+  const [narration, setNarration] = useState<NarrationResult | null>(null);
+  const [narrBusy, setNarrBusy] = useState(false);
+  const [narrError, setNarrError] = useState<string | null>(null);
+  const [narrStatus, setNarrStatus] = useState('');
+  const [playheadMs, setPlayheadMs] = useState<number | null>(null);
+
+  const clientRef = useRef<RenderClient | null>(null);
+  const specRef = useRef<JobSpec | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const playRafRef = useRef<number>(0);
+
+  const pushLog = useCallback((message: string) => {
+    setLogs((prev) => [...prev.slice(-120), `${new Date().toLocaleTimeString()} ${message}`]);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    collectCapabilities()
+      .then((value) => {
+        if (!cancelled) setReport(value);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setProbeError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+      clientRef.current?.dispose();
+      cancelAnimationFrame(playRafRef.current);
+    };
+  }, []);
+
+  const buildSpec = useCallback(
+    (jobId: string): JobSpec | null => {
+      if (!report?.bestVideoCodec) return null;
+      const aac = report.audioCodecs.find((codec) => codec.codec === 'mp4a.40.2' && codec.supported);
+      const frames = Math.round(durationSec * 30);
+      return {
+        jobId,
+        width: TARGET_WIDTH,
+        height: TARGET_HEIGHT,
+        fps: 30,
+        totalFrames: frames,
+        postFx,
+        bitrate: TARGET_BITRATE,
+        keyFrameInterval: KEYFRAME_INTERVAL,
+        checkpointInterval: CHECKPOINT_INTERVAL,
+        videoCodec: report.bestVideoCodec.codec,
+        container: 'mp4',
+        audio: aac
+          ? { sampleRate: 48000, numberOfChannels: 2, codec: aac.codec }
+          : null,
+      };
+    },
+    [durationSec, postFx, report],
+  );
+
+  const startRun = useCallback(
+    async (resumeFrom: number, jobId: string, reset: boolean) => {
+      const spec = buildSpec(jobId);
+      if (!spec) {
+        setRunError('No usable video codec was detected.');
+        return;
+      }
+      specRef.current = spec;
+      setRunError(null);
+      setPhase('running');
+      setProgress(null);
+      if (reset) {
+        setResult(null);
+        setVideoUrl(null);
+        setCheckpoints([]);
+        setResumePoint(null);
+        setInterruption(null);
+        setPlayedOnDevice(null);
+      }
+
+      const client = clientRef.current ?? new RenderClient();
+      clientRef.current = client;
+
+      let audio = null;
+      if (reset) {
+        try {
+          pushLog('rendering procedural audio bed…');
+          const bed = await renderAmbientBed(durationSec, 48000);
+          audio = bed;
+          pushLog(`audio bed ready: ${bed.channels[0].length} frames @ ${bed.sampleRate} Hz`);
+        } catch (err) {
+          pushLog(`audio bed failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      try {
+        // Ask for durable storage before writing a large chunk store.
+        if (reset) {
+          await navigator.storage?.persist?.().catch(() => undefined);
+        }
+        const rendered = await client.start(spec, {
+          audio,
+          resumeFrom,
+          reset,
+          handlers: {
+            onProgress: (info) =>
+              setProgress({
+                frame: info.frame,
+                total: info.total,
+                msPerFrame: info.msPerFrame,
+                elapsedMs: info.elapsedMs,
+                checkpointedFrame: info.checkpointedFrame,
+              }),
+            onCheckpoint: (frame) => setCheckpoints((prev) => [...prev, frame]),
+            onInfo: (info) => setRendererInfo(info),
+            onMuxing: (chunks) => pushLog(`muxing ${chunks} chunks…`),
+            onLog: pushLog,
+          },
+        });
+        const url = URL.createObjectURL(rendered.blob);
+        setVideoUrl((previous) => {
+          if (previous) URL.revokeObjectURL(previous);
+          return url;
+        });
+        setResult(rendered);
+        setPhase('done');
+        pushLog(`done: ${formatBytes(rendered.bytes)} in ${formatSeconds(rendered.msPerFrame * rendered.totalFrames)}`);
+        if (resumeFrom > 0) {
+          setInterruption((prev) => (prev ? { ...prev, ok: true } : { killedAt: resumeFrom, resumedFrom: resumeFrom, ok: true }));
+        }
+      } catch (err) {
+        if (err instanceof CancelledError) {
+          setPhase('paused');
+          pushLog(`cancelled at checkpoint ${err.checkpointedFrame}`);
+          setResumePoint({ jobId, frame: err.checkpointedFrame });
+        } else {
+          setPhase('error');
+          const message = err instanceof Error ? err.message : String(err);
+          setRunError(message);
+          pushLog(`error: ${message}`);
+        }
+      }
+    },
+    [buildSpec, durationSec, pushLog],
+  );
+
+  const handleStart = useCallback(() => {
+    const jobId = `job-${Date.now().toString(36)}`;
+    void startRun(0, jobId, true);
+  }, [startRun]);
+
+  const handleCancel = useCallback(() => {
+    clientRef.current?.cancel();
+    pushLog('cancel requested — finishing the current checkpoint');
+  }, [pushLog]);
+
+  const handleKill = useCallback(async () => {
+    const spec = specRef.current;
+    clientRef.current?.kill();
+    if (!spec) return;
+    pushLog('worker terminated mid-render (simulated tab kill)');
+    const state = await readResumeState(spec.jobId);
+    const frame = state?.lastCompletedFrame ?? 0;
+    setResumePoint({ jobId: spec.jobId, frame });
+    setInterruption({ killedAt: frame, resumedFrom: 0, ok: false });
+    setPhase('paused');
+    pushLog(`last durable checkpoint: frame ${frame}`);
+  }, [pushLog]);
+
+  const handleResume = useCallback(() => {
+    if (!resumePoint) return;
+    void startRun(resumePoint.frame, resumePoint.jobId, false);
+    setInterruption((prev) => (prev ? { ...prev, resumedFrom: resumePoint.frame } : null));
+  }, [resumePoint, startRun]);
+
+  const handleNarrate = useCallback(async () => {
+    setNarrBusy(true);
+    setNarrError(null);
+    setNarration(null);
+    setNarrStatus('starting…');
+    try {
+      const value = await synthesizeNarration({
+        text: narrText,
+        onProgress: setNarrStatus,
+      });
+      setNarration(value);
+      setNarrStatus(`ready: ${value.visemeFrames.length} visemes`);
+    } catch (err) {
+      setNarrError(err instanceof Error ? `${err.name}: ${err.message}` : String(err));
+      setNarrStatus('failed');
+    } finally {
+      setNarrBusy(false);
+    }
+  }, [narrText]);
+
+  const handlePlayNarration = useCallback(() => {
+    if (!narration) return;
+    const ctx = audioCtxRef.current ?? new AudioContext();
+    audioCtxRef.current = ctx;
+    void ctx.resume();
+    const source = ctx.createBufferSource();
+    source.buffer = narration.audioBuffer;
+    source.connect(ctx.destination);
+    const startedAt = ctx.currentTime;
+    const durationMs = narration.durationMs;
+    source.start();
+
+    const tick = () => {
+      const elapsed = (ctx.currentTime - startedAt) * 1000;
+      if (elapsed > durationMs + 150) {
+        setPlayheadMs(null);
+        return;
+      }
+      setPlayheadMs(elapsed);
+      playRafRef.current = requestAnimationFrame(tick);
+    };
+    playRafRef.current = requestAnimationFrame(tick);
+  }, [narration]);
+
+  const activeViseme = useMemo(
+    () => (narration && playheadMs !== null ? visemeAt(narration.visemeFrames, playheadMs) : null),
+    [narration, playheadMs],
+  );
+
+  const projectedMs = useMemo(() => {
+    if (!result) return null;
+    return result.msPerFrame * 2700;
+  }, [result]);
+
+  const buildReportObject = useCallback(() => {
+    const spec = specRef.current;
+    return {
+      kind: 'blockstudio-m1-device-proof',
+      version: '1.0.0',
+      generatedAt: new Date().toISOString(),
+      device: {
+        userAgent: navigator.userAgent,
+        screen: { width: window.screen.width, height: window.screen.height, dpr: window.devicePixelRatio },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+      },
+      capabilities: report,
+      benchmark: result
+        ? {
+            spec,
+            width: result.width,
+            height: result.height,
+            fps: result.fps,
+            totalFrames: result.totalFrames,
+            codec: result.videoCodec,
+            audioIncluded: result.audioIncluded,
+            audioCodec: result.audioCodec,
+            bytes: result.bytes,
+            msPerFrame: result.msPerFrame,
+            msPerFrameRenderOnly: result.msPerFrameRenderOnly,
+            renderMs: result.renderMs,
+            encodeMs: result.encodeMs,
+            muxMs: result.muxMs,
+            firstFrameMs: result.firstFrameMs,
+            lastFrameMs: result.lastFrameMs,
+            resumedFrom: result.resumedFrom,
+            projected90sMs: result.msPerFrame * 2700,
+            checkpoints,
+          }
+        : null,
+      interruption,
+      narration: narration
+        ? {
+            visemesValid: narration.visemesValid,
+            visemeCount: narration.visemeFrames.length,
+            wordCount: narration.words.length,
+            durationMs: narration.durationMs,
+            utterances: narration.utterances,
+            modelConnectMs: narration.modelConnectMs,
+            synthMs: narration.synthMs,
+            firstVisemes: narration.visemeFrames.slice(0, 12),
+            firstWords: narration.words.slice(0, 10),
+          }
+        : null,
+      playback: { confirmedOnDevice: playedOnDevice, note: playbackNote, rendererInfo },
+      userNotes: notes,
+      logTail: logs.slice(-40),
+    };
+  }, [checkpoints, interruption, logs, narration, notes, playedOnDevice, playbackNote, rendererInfo, report, result]);
+
+  const downloadReport = useCallback(() => {
+    const payload = JSON.stringify(buildReportObject(), null, 2);
+    const blob = new Blob([payload], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `blockstudio-m1-report-${Date.now()}.json`;
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  }, [buildReportObject]);
+
+  /**
+   * A single, always-visible text artefact. Clipboard and Share both fail on
+   * some Android configurations, so the summary is also rendered into a
+   * selectable textarea — the user can always long-press and copy it.
+   */
+  const summaryText = useMemo(() => {
+    const lines: string[] = [];
+    lines.push('BLOCKSTUDIO — M1 DEVICE PROOF');
+    lines.push(`Generated: ${new Date().toISOString()}`);
+    lines.push('');
+    lines.push('DEVICE');
+    lines.push(`  Browser: ${report?.browserGuess ?? '?'} (${report?.verdict ?? '?'})`);
+    lines.push(`  UA: ${navigator.userAgent}`);
+    lines.push(
+      `  Screen: ${window.screen.width}x${window.screen.height} @${window.devicePixelRatio}x · viewport ${window.innerWidth}x${window.innerHeight}`,
+    );
+    lines.push(`  GPU: ${rendererInfo?.renderer ?? report?.worker.renderer ?? 'unknown'}`);
+    lines.push(
+      `  Cores: ${report?.hardwareConcurrency ?? '?'} · device memory: ${report?.deviceMemoryGb ?? '?'} GB · webgl2-in-worker: ${report?.worker.webgl2 ? 'yes' : 'no'}`,
+    );
+    lines.push(
+      `  Codecs: video ${report?.bestVideoCodec?.codec ?? 'none'} · audio ${report?.bestAudioCodec?.codec ?? 'none'} · mediaRecorder fallbacks ${report?.mediaRecorderMimeTypes.length ?? 0}`,
+    );
+    lines.push('');
+    lines.push('M1 GATE');
+    lines.push(
+      `  1. Real 720p MP4: ${result ? `YES — ${formatBytes(result.bytes)}, ${result.videoCodec}${result.audioIncluded ? ` + ${result.audioCodec}` : ' (silent)'}` : 'NOT RUN'}`,
+    );
+    lines.push(
+      `  2. Played on device: ${playedOnDevice === null ? 'NOT ANSWERED' : playedOnDevice ? 'YES' : 'NO'}${playbackNote ? ` — "${playbackNote}"` : ''}`,
+    );
+    if (result) {
+      lines.push(
+        `  3. Speed: ${result.msPerFrame.toFixed(1)} ms/frame total (render ${result.msPerFrameRenderOnly.toFixed(1)} + encode ${(result.encodeMs / result.totalFrames).toFixed(1)}), mux ${(result.muxMs / 1000).toFixed(2)} s`,
+      );
+      lines.push(
+        `     ${result.totalFrames} frames, first ${result.firstFrameMs.toFixed(0)} ms, last ${result.lastFrameMs.toFixed(0)} ms`,
+      );
+      lines.push(`     projected 90 s (2700 frames): ${((result.msPerFrame * 2700) / 1000).toFixed(1)} s`);
+    } else {
+      lines.push('  3. Speed: NOT MEASURED');
+    }
+    lines.push(
+      `  4. Interruption: ${
+        interruption
+          ? `checkpoint ${interruption.killedAt}, resumed from ${interruption.resumedFrom}, completed=${interruption.ok}`
+          : 'NOT RUN'
+      }`,
+    );
+    if (result && result.resumedFrom > 0) {
+      lines.push(`     final file came from a resumed render (started at frame ${result.resumedFrom})`);
+    }
+    lines.push(
+      `  5. HeadTTS visemes: ${
+        narration
+          ? `${narration.visemeFrames.length} visemes, timestamps valid=${narration.visemesValid}, ${Math.round(narration.durationMs)} ms audio, synth ${Math.round(narration.synthMs)} ms, model connect ${Math.round(narration.modelConnectMs)} ms`
+          : narrError
+            ? `FAILED — ${narrError}`
+            : 'NOT RUN'
+      }`,
+    );
+    if (narration) {
+      lines.push(`     sample: ${narration.visemeFrames.slice(0, 8).map((f) => `${f.viseme}@${Math.round(f.timeMs)}ms`).join(' ')}`);
+      lines.push(`     words: ${narration.words.slice(0, 8).map((w) => `${w.word}@${Math.round(w.timeMs)}`).join(' ')}`);
+    }
+    lines.push(`  6. Browser report: included below / in the JSON`);
+    lines.push('');
+    if (checkpoints.length) lines.push(`Checkpoints reached: ${checkpoints.join(', ')}`);
+    if (notes) lines.push(`Notes: ${notes}`);
+    lines.push('');
+    lines.push('RAW');
+    lines.push(`  ${JSON.stringify({ verdict: report?.verdict, worker: report?.worker, videoCodecs: report?.videoCodecs, audioCodecs: report?.audioCodecs, storage: report?.storage })}`);
+    return lines.join('\n');
+  }, [
+    checkpoints,
+    interruption,
+    narrError,
+    narration,
+    notes,
+    playedOnDevice,
+    playbackNote,
+    rendererInfo,
+    report,
+    result,
+  ]);
+
+  const shareSummary = useCallback(async () => {
+    const nav = navigator as Navigator & { share?: (data: ShareData) => Promise<void> };
+    if (nav.share) {
+      try {
+        await nav.share({ title: 'BLOCKSTUDIO M1 device proof', text: summaryText });
+        return;
+      } catch {
+        /* user cancelled or share refused — fall through to copy */
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(summaryText);
+      setExportStatus('Copied to clipboard');
+    } catch {
+      setExportStatus('Copy failed — select the text box below and copy manually');
+    }
+  }, [summaryText]);
+
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+
+  const downloadSummary = useCallback(() => {
+    const blob = new Blob([summaryText], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `blockstudio-m1-summary-${Date.now()}.txt`;
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  }, [summaryText]);
+
+  return (
+    <main>
+      <h1>BLOCKSTUDIO · M1 Device Proof</h1>
+      <p className="sub">
+        Measures what this browser can actually do, then renders a real 720×1280 MP4 on the device. Nothing here is
+        simulated — if a number is missing, it failed.
+      </p>
+
+      {probeError && <div className="card">Capability probe failed: {probeError}</div>}
+
+      {!report && !probeError && (
+        <section className="card">
+          <p className="sub">Probing this browser…</p>
+        </section>
+      )}
+
+      {report && <CapabilityPanel report={report} />}
+
+      <section className="card">
+        <h2>
+          Live preview
+          <span className="badge">9:16 · 240×427</span>
+        </h2>
+        <PreviewCanvas open={activeViseme?.open ?? 0} wide={activeViseme?.wide ?? 0} />
+        <p className="note">The same engine module used for export, running on the UI thread at reduced size.</p>
+      </section>
+
+      <section className="card">
+        <h2>
+          Render test
+          <span className={`badge ${phase === 'done' ? 'good' : phase === 'error' ? 'bad' : phase === 'running' ? 'warn' : ''}`}>
+            {phase}
+          </span>
+        </h2>
+
+        <div className="field">
+          <span className="k">Clip length</span>
+          <span className="v">
+            <select
+              value={durationSec}
+              onChange={(event) => setDurationSec(Number(event.target.value))}
+              disabled={phase === 'running'}
+              style={{ minWidth: 120 }}
+            >
+              <option value={5}>5 s (150 frames)</option>
+              <option value={10}>10 s (300 frames)</option>
+              <option value={15}>15 s (450 frames)</option>
+            </select>
+          </span>
+        </div>
+        <div className="field">
+          <span className="k">Post-processing overlay</span>
+          <span className="v">
+            <button onClick={() => setPostFx((value) => !value)} disabled={phase === 'running'} style={{ minHeight: 38, padding: '6px 12px' }}>
+              {postFx ? 'on' : 'off'}
+            </button>
+          </span>
+        </div>
+        <div className="field">
+          <span className="k">Target</span>
+          <span className="v">
+            720×1280 · 30 fps · {formatBytes(TARGET_BITRATE / 8)}/s
+          </span>
+        </div>
+
+        {progress && (
+          <>
+            <div className="meter">
+              <span style={{ width: `${Math.round((progress.frame / progress.total) * 100)}%` }} />
+            </div>
+            <div className="stats">
+              <div className="stat">
+                <div className="label">Frame</div>
+                <div className="value">
+                  {progress.frame} / {progress.total}
+                </div>
+              </div>
+              <div className="stat">
+                <div className="label">ms / frame</div>
+                <div className="value">{progress.msPerFrame.toFixed(1)}</div>
+              </div>
+              <div className="stat">
+                <div className="label">Elapsed</div>
+                <div className="value">{formatSeconds(progress.elapsedMs)}</div>
+              </div>
+              <div className="stat">
+                <div className="label">Checkpoint</div>
+                <div className="value">{progress.checkpointedFrame}</div>
+              </div>
+            </div>
+          </>
+        )}
+
+        <div className="row" style={{ marginTop: 12 }}>
+          <button className="primary" onClick={handleStart} disabled={phase === 'running' || !report}>
+            {phase === 'running' ? 'Rendering…' : 'Render 720p MP4'}
+          </button>
+          {phase === 'running' && (
+            <>
+              <button onClick={handleCancel}>Cancel</button>
+              <button className="danger" onClick={() => void handleKill()}>
+                Kill worker
+              </button>
+            </>
+          )}
+          {phase !== 'running' && resumePoint && resumePoint.frame > 0 && (
+            <button className="primary" onClick={handleResume}>
+              Resume from {resumePoint.frame}
+            </button>
+          )}
+        </div>
+
+        {interruption && (
+          <p className={`note ${interruption.ok ? '' : 'warn'}`}>
+            Interruption: durable checkpoint at frame {interruption.killedAt}
+            {interruption.resumedFrom > 0 ? `, resumed from ${interruption.resumedFrom}` : ''}
+            {interruption.ok ? ' — completed successfully.' : ' — press resume to finish.'}
+          </p>
+        )}
+
+        {runError && <p className="note warn">{runError}</p>}
+
+        {checkpoints.length > 0 && (
+          <p className="note">Checkpoints: {checkpoints.join(', ')}</p>
+        )}
+
+        {logs.length > 0 && <div className="log">{logs.join('\n')}</div>}
+      </section>
+
+      {result && videoUrl && (
+        <section className="card">
+          <h2>
+            Result
+            <span className="badge good">MP4</span>
+          </h2>
+          <video className="result" src={videoUrl} controls playsInline preload="metadata" />
+          <div className="stats">
+            <div className="stat">
+              <div className="label">File size</div>
+              <div className="value">{formatBytes(result.bytes)}</div>
+            </div>
+            <div className="stat">
+              <div className="label">ms / frame</div>
+              <div className="value">{result.msPerFrame.toFixed(1)}</div>
+            </div>
+            <div className="stat">
+              <div className="label">Render only</div>
+              <div className="value">{result.msPerFrameRenderOnly.toFixed(1)}</div>
+            </div>
+            <div className="stat">
+              <div className="label">Mux</div>
+              <div className="value">{(result.muxMs / 1000).toFixed(2)} s</div>
+            </div>
+            <div className="stat">
+              <div className="label">Est. 90 s render</div>
+              <div className="value">{projectedMs ? formatSeconds(projectedMs) : '—'}</div>
+            </div>
+            <div className="stat">
+              <div className="label">First / last frame</div>
+              <div className="value">
+                {result.firstFrameMs.toFixed(0)} / {result.lastFrameMs.toFixed(0)}
+              </div>
+            </div>
+          </div>
+          <p className="note">
+            {result.videoCodec}
+            {result.audioIncluded ? ` + ${result.audioCodec}` : ' · video only'} · resumed from frame{' '}
+            {result.resumedFrom}
+          </p>
+
+          <hr />
+          <p className="note" style={{ marginBottom: 8 }}>
+            Did the video actually play and show the animated scene?
+          </p>
+          <div className="row">
+            <button onClick={() => setPlayedOnDevice(true)} className={playedOnDevice === true ? 'primary' : ''}>
+              Yes, it played
+            </button>
+            <button onClick={() => setPlayedOnDevice(false)} className={playedOnDevice === false ? 'danger' : ''}>
+              No / broken
+            </button>
+          </div>
+          <input
+            type="text"
+            placeholder="Anything odd? (black frames, no audio, stutter…)"
+            value={playbackNote}
+            onChange={(event) => setPlaybackNote(event.target.value)}
+            style={{ marginTop: 10 }}
+          />
+          <a href={videoUrl} download={`blockstudio-m1-${Date.now()}.mp4`}>
+            <button style={{ width: '100%', marginTop: 10 }}>Save MP4 to device</button>
+          </a>
+        </section>
+      )}
+
+      <section className="card">
+        <h2>
+          Narration + visemes
+          <span className={`badge ${narration?.visemesValid ? 'good' : narration ? 'bad' : ''}`}>
+            {narration ? (narration.visemesValid ? 'timestamps valid' : 'invalid') : 'not run'}
+          </span>
+        </h2>
+        <p className="sub">
+          HeadTTS with on-device inference. First run downloads the model (tens of MB) — it will be slow on mobile data.
+        </p>
+        <textarea value={narrText} onChange={(event) => setNarrText(event.target.value)} disabled={narrBusy} />
+        <div className="row" style={{ marginTop: 10 }}>
+          <button className="primary" onClick={() => void handleNarrate()} disabled={narrBusy}>
+            {narrBusy ? 'Synthesising…' : 'Synthesise'}
+          </button>
+          <button onClick={handlePlayNarration} disabled={!narration}>
+            Play
+          </button>
+        </div>
+        {narrStatus && <p className="note">{narrStatus}</p>}
+        {narrError && <p className="note warn">{narrError}</p>}
+
+        {narration && (
+          <>
+            <div className="stats">
+              <div className="stat">
+                <div className="label">Visemes</div>
+                <div className="value">{narration.visemeFrames.length}</div>
+              </div>
+              <div className="stat">
+                <div className="label">Words</div>
+                <div className="value">{narration.words.length}</div>
+              </div>
+              <div className="stat">
+                <div className="label">Audio</div>
+                <div className="value">{(narration.durationMs / 1000).toFixed(2)} s</div>
+              </div>
+              <div className="stat">
+                <div className="label">Synth time</div>
+                <div className="value">{formatSeconds(narration.synthMs)}</div>
+              </div>
+            </div>
+            <div className="viseme-strip">
+              {narration.visemeFrames.slice(0, 48).map((frame, index) => (
+                <span key={`${frame.timeMs}-${index}`} className={activeViseme === frame ? 'active' : ''}>
+                  {frame.viseme}·{Math.round(frame.timeMs)}
+                </span>
+              ))}
+            </div>
+            <p className="note">
+              Press play: the preview mouth is driven by the timestamps above, so you can see whether the lip-sync data
+              is real.
+            </p>
+          </>
+        )}
+      </section>
+
+      <section className="card">
+        <h2>
+          Report
+          <span className="badge">JSON</span>
+        </h2>
+        <p className="sub">Send this back so the results can be written up honestly.</p>
+        <textarea
+          placeholder="Your own notes: battery %, how warm the phone got, whether the tab stayed alive…"
+          value={notes}
+          onChange={(event) => setNotes(event.target.value)}
+        />
+        <div className="row" style={{ marginTop: 10 }}>
+          <button className="primary" onClick={() => void shareSummary()}>
+            Share / copy summary
+          </button>
+          <button onClick={downloadReport}>Download JSON</button>
+          <button onClick={downloadSummary}>Save summary .txt</button>
+        </div>
+        {exportStatus && <p className="note">{exportStatus}</p>}
+        <p className="note" style={{ marginTop: 10, marginBottom: 4 }}>
+          If sharing fails, select everything in this box and copy it:
+        </p>
+        <textarea
+          readOnly
+          value={summaryText}
+          onFocus={(event) => event.currentTarget.select()}
+          style={{ minHeight: 220, fontFamily: 'var(--mono)', fontSize: '0.68rem' }}
+        />
+      </section>
+
+      <p className="note" style={{ paddingBottom: 20 }}>
+        This proves rendering, encoding, muxing, resume and viseme timing on your device. It does not yet include the
+        story compiler, the character system or the full UI — those follow only if these numbers hold up.
+      </p>
+    </main>
+  );
+}

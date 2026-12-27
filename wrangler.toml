@@ -1,0 +1,10 @@
+# Deploy target for the Cloudflare "Workers with static assets" flow.
+# Ignored by a classic Cloudflare Pages project.
+#
+# The build (scripts/ci-build.mjs) mirrors the app output to ./dist at the repo
+# root, so this path is correct when Root directory is left blank.
+name = "blockstudio-m1"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "./dist"

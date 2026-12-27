@@ -1,0 +1,15 @@
+{
+  "name": "blockstudio-ai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "BLOCKSTUDIO AI. The repository root is a deployment shim; the M1 harness lives in apps/proof.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "build": "node scripts/ci-build.mjs",
+    "deploy": "wrangler deploy",
+    "preview:deploy": "wrangler versions upload"
+  }
+}
